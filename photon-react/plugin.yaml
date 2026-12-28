@@ -1,6 +1,6 @@
 name: photon-react
 kind: standalone
 version: 0.1.0
-description: Photonの現在のDMにiMessageのTapbackだけで相づちを返す。
+description: Send an iMessage Tapback to the current message in a Photon DM.
 provides_tools: [photon_react]
 capabilities: [gateway.platform_actions]

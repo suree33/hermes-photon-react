@@ -1,12 +1,10 @@
-"""Native iMessage Tapbacks for the active Photon DM only."""
-
 import json
 
 TAPBACKS = ("❤️", "👍", "👎", "😂", "‼️", "❓")
 DESCRIPTION = (
-    "defaultのPhoton DMで、今届いたメッセージにだけTapbackで相づちを返す。"
-    "送信に成功し、相づちだけで十分なら、最終回答は [SILENT] だけにする。"
-    "失敗時や質問への回答が必要なときは、通常の文章で返す。"
+    "React to the current Photon DM on the default profile. "
+    "If the Tapback succeeds and no further reply is needed, respond only with [SILENT]. "
+    "If it fails or the user needs an answer, reply in text."
 )
 
 
@@ -19,15 +17,15 @@ async def _send(emoji: str, plugin_id: str) -> dict:
     from hermes_cli.plugin_capabilities import plugin_capability_granted
     from hermes_cli.profiles import get_active_profile_name
 
-    bound = session.bound_session_env  # Never fall back to a process-wide routing mirror.
     event = session._SESSION_TURN_EVENT.get()
     key = session.bound_session_key()
-    chat_id = bound("HERMES_SESSION_CHAT_ID")
-    message_id = bound("HERMES_SESSION_MESSAGE_ID")
+    chat_id = session.bound_session_env("HERMES_SESSION_CHAT_ID")
+    message_id = session.bound_session_env("HERMES_SESSION_MESSAGE_ID")
     if (not key or event is None or event.internal or is_delegated_child_context()
-            or bound("HERMES_CRON_SESSION") or bound("HERMES_SESSION_PLATFORM") != "photon"
-            or bound("HERMES_SESSION_CHAT_TYPE") != "dm"
-            or bound("HERMES_SESSION_PROFILE") not in ("", "default")
+            or session.bound_session_env("HERMES_CRON_SESSION")
+            or session.bound_session_env("HERMES_SESSION_PLATFORM") != "photon"
+            or session.bound_session_env("HERMES_SESSION_CHAT_TYPE") != "dm"
+            or session.bound_session_env("HERMES_SESSION_PROFILE") not in ("", "default")
             or get_active_profile_name() != "default"
             or not all(isinstance(v, str) and v.strip() for v in (chat_id, message_id))):
         return {"error": "no_current_photon_dm"}

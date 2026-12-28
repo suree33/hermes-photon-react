@@ -1,5 +1,3 @@
-"""Run with Hermes' Python: python -B -m unittest discover -s photon-react."""
-
 import asyncio
 import importlib.util
 import json
