@@ -6,10 +6,9 @@ from wcwidth import wcwidth
 from wcwidth.grapheme import _is_extended_pictographic, iter_graphemes
 
 DESCRIPTION = (
-    "React to the current Photon DM on the default profile. "
-    "Set a Tapback with emoji or retract yours with remove=true. Never supply both. "
-    "If the Tapback succeeds and no further reply is needed, respond only with [SILENT]. "
-    "If it fails or the user needs an answer, reply in text."
+    "Set or remove your Tapback on the current Photon DM (default profile only). "
+    "Choose one: emoji or remove=true. "
+    "Reply in text if the action fails or the user needs an answer. Otherwise reply only with [SILENT]."
 )
 
 
@@ -92,7 +91,7 @@ def register(ctx):
         elif isinstance(args, dict) and args.keys() == {"remove"} and args["remove"] is True:
             emoji = None
         else:
-            return json.dumps({"error": "expected a single emoji or remove=true, not both"})
+            return json.dumps({"error": "Pass one emoji in emoji or set remove=true."})
         try:
             return json.dumps(await _send(emoji, ctx.plugin_id))
         except Exception:
@@ -109,10 +108,7 @@ def register(ctx):
                 "properties": {
                     "emoji": {
                         "type": "string", "minLength": 1,
-                        "description": (
-                            "One emoji, including composite emoji. Native Tapbacks: ❤️ 👍 👎 😂 ‼️ ❓. "
-                            "Other emoji are sent unchanged as custom reactions."
-                        ),
+                        "description": "One emoji. ❤️ 👍 👎 😂 ‼️ ❓ become native Tapbacks. Others are custom reactions.",
                     },
                     "remove": {"type": "boolean", "enum": [True], "description": "Retract your Tapback."},
                 },
