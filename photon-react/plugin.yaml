@@ -1,0 +1,6 @@
+name: photon-react
+kind: standalone
+version: 0.1.0
+description: Photonの現在のDMにiMessageのTapbackだけで相づちを返す。
+provides_tools: [photon_react]
+capabilities: [gateway.platform_actions]
