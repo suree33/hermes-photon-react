@@ -96,8 +96,23 @@ class PhotonReactTest(unittest.IsolatedAsyncioTestCase):
                 self.bind(**changes)
                 await self.assert_refused({'emoji': '👍'})
         self.bind()
-        self.profile.return_value = 'other'
-        await self.assert_refused({'emoji': '👍'})
+
+    async def test_named_profile_can_set_and_remove_tapbacks(self):
+        self.profile.return_value = 'work'
+        self.source.profile = 'work'
+        self.bind(profile='work')
+        self.assertEqual(json.loads(await self.invoke({'emoji': '👍'})), {'success': True})
+        self.assertEqual(json.loads(await self.invoke({'remove': True})), {'success': True})
+        self.react.assert_awaited_once_with(chat_id='chat-A', message_id='msg-A', emoji='👍')
+        self.unreact.assert_awaited_once_with(chat_id='chat-A', message_id='msg-A')
+
+    async def test_named_profile_rejects_conflicting_routes(self):
+        self.profile.return_value = 'work'
+        for session, source in (('default', 'work'), ('work', 'default'), ('other', 'other')):
+            self.bind(profile=session)
+            self.source.profile = source
+            await self.assert_refused({'emoji': '👍'})
+            await self.assert_refused({'remove': True})
 
     async def test_no_process_environment_fallback(self):
         session_context.reset_session_vars()
@@ -207,6 +222,7 @@ class PhotonReactTest(unittest.IsolatedAsyncioTestCase):
         schema = self.tool['schema']
         self.assertEqual(schema['name'], 'photon_react')
         self.assertIn('[SILENT]', schema['description'])
+        self.assertNotIn('default profile', schema['description'])
         parameters = schema['parameters']
         self.assertEqual(parameters['type'], 'object')
         self.assertEqual(parameters['minProperties'], 1)
