@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out Hermes Agent
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: NousResearch/hermes-agent
+          ref: 4f19896848cf7d09d934ec99c12f1c2e6c7de6ec # v1.1.1
+          path: .hermes-agent
+          persist-credentials: false
+      - name: Build the Hermes environment
+        working-directory: .hermes-agent
+        run: python3 -m pm.build_env --source . --out .venv
+      - name: Run unit tests
+        run: .hermes-agent/.venv/bin/python -m unittest -v
