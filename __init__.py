@@ -110,8 +110,7 @@ def register(ctx):
                     "emoji": {
                         "type": "string", "minLength": 1,
                         "description": (
-                            "One emoji, including composite emoji. Native Tapback aliases: "
-                            "❤️ love, 👍 like, 👎 dislike, 😂 laugh, ‼️ emphasize, ❓ question. "
+                            "One emoji, including composite emoji. Native Tapbacks: ❤️ 👍 👎 😂 ‼️ ❓. "
                             "Other emoji are sent unchanged as custom reactions."
                         ),
                     },
