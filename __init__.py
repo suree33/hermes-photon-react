@@ -6,7 +6,7 @@ from wcwidth import wcwidth
 from wcwidth.grapheme import _is_extended_pictographic, iter_graphemes
 
 DESCRIPTION = (
-    "Set or remove your Tapback on the current Photon DM (default profile only). "
+    "Set or remove your Tapback on the current Photon DM. "
     "Choose one: emoji or remove=true. "
     "Reply in text if the action fails or the user needs an answer. Otherwise reply only with [SILENT]."
 )
@@ -42,12 +42,12 @@ async def _send(emoji: str | None, plugin_id: str) -> dict:
     key = session.bound_session_key()
     chat_id = session.bound_session_env("HERMES_SESSION_CHAT_ID")
     message_id = session.bound_session_env("HERMES_SESSION_MESSAGE_ID")
+    profile = get_active_profile_name()
     if (not key or event is None or event.internal or is_delegated_child_context()
             or session.bound_session_env("HERMES_CRON_SESSION")
             or session.bound_session_env("HERMES_SESSION_PLATFORM") != "photon"
             or session.bound_session_env("HERMES_SESSION_CHAT_TYPE") != "dm"
-            or session.bound_session_env("HERMES_SESSION_PROFILE") not in ("", "default")
-            or get_active_profile_name() != "default"
+            or session.bound_session_env("HERMES_SESSION_PROFILE") not in ("", profile)
             or not all(isinstance(v, str) and v.strip() for v in (chat_id, message_id))):
         return {"error": "no_current_photon_dm"}
     if not plugin_capability_granted(plugin_id, "gateway.platform_actions"):
@@ -65,7 +65,7 @@ async def _send(emoji: str | None, plugin_id: str) -> dict:
             return {"error": "turn_expired"}
         source = event.source
         if (source.platform != platform or source.chat_type != "dm" or source.chat_id != chat_id
-                or source.profile not in (None, "", "default")
+                or source.profile not in (None, "", profile)
                 or not isinstance(event.message_id, str) or not event.message_id.strip()
                 or event.message_id != source.message_id or event.reply_anchor_override
                 or (state.turn.follow_up_event is not event and message_id != event.message_id)):
