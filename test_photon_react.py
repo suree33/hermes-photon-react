@@ -21,7 +21,7 @@ class PhotonReactTest(unittest.IsolatedAsyncioTestCase):
         spec = importlib.util.spec_from_file_location('photon_react', path)
         plugin = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(plugin)
-        ctx = Mock(plugin_id='photon-react')
+        ctx = Mock(plugin_id='photon-tapback')
         plugin.register(ctx)
         ctx.register_tool.assert_called_once()
         self.tool = ctx.register_tool.call_args.kwargs
@@ -39,7 +39,9 @@ class PhotonReactTest(unittest.IsolatedAsyncioTestCase):
             _peek_session_state=lambda key: SimpleNamespace(turn=self.turn) if key == 'session-A' else None,
         )
         self.react = AsyncMock(return_value={'success': True})
-        self.adapter = SimpleNamespace(platform=Platform('photon'), is_connected=True, add_reaction=self.react)
+        self.unreact = AsyncMock(return_value={'success': True})
+        self.adapter = SimpleNamespace(platform=Platform('photon'), is_connected=True,
+                                       add_reaction=self.react, remove_reaction=self.unreact)
         self.live = self.enterContext(patch('gateway.outbound.senders._live_adapter',
                                              return_value=(self.runner, self.adapter)))
         self.profile = self.enterContext(patch('hermes_cli.profiles.get_active_profile_name', return_value='default'))
@@ -59,15 +61,31 @@ class PhotonReactTest(unittest.IsolatedAsyncioTestCase):
         self.react.side_effect = send
         result = await asyncio.to_thread(lambda: asyncio.run(self.invoke({'emoji': '❤️'})))
         self.assertEqual(json.loads(result), {'success': True})
-        self.grant.assert_called_once_with('photon-react', 'gateway.platform_actions')
+        self.grant.assert_called_once_with('photon-tapback', 'gateway.platform_actions')
         self.live.assert_called_once_with(Platform('photon'), 'chat-A')
         self.react.assert_awaited_once_with(chat_id='chat-A', message_id='msg-A', emoji='❤️')
+        self.unreact.assert_not_called()
+
+    async def test_worker_removes_on_gateway_loop_with_exact_ids(self):
+        async def remove(**kwargs):
+            self.assertIs(asyncio.get_running_loop(), self.loop)
+            self.assertEqual(kwargs, {'chat_id': 'chat-A', 'message_id': 'msg-A'})
+            return {'success': True, 'message_id': 'msg-A'}
+
+        self.unreact.side_effect = remove
+        result = await asyncio.to_thread(lambda: asyncio.run(self.invoke({'remove': True})))
+        self.assertEqual(json.loads(result), {'success': True})
+        self.grant.assert_called_once_with('photon-tapback', 'gateway.platform_actions')
+        self.live.assert_called_once_with(Platform('photon'), 'chat-A')
+        self.unreact.assert_awaited_once_with(chat_id='chat-A', message_id='msg-A')
+        self.react.assert_not_called()
 
     async def assert_refused(self, args):
         result = json.loads(await self.invoke(args))
         self.assertEqual(set(result), {'error'})
         self.assertTrue(result['error'])
         self.react.assert_not_called()
+        self.unreact.assert_not_called()
 
     async def test_non_photon_or_missing_context(self):
         for changes in ({'platform': 'telegram'}, {'chat_type': 'group'}, {'profile': 'other'},
@@ -78,8 +96,23 @@ class PhotonReactTest(unittest.IsolatedAsyncioTestCase):
                 self.bind(**changes)
                 await self.assert_refused({'emoji': '👍'})
         self.bind()
-        self.profile.return_value = 'other'
-        await self.assert_refused({'emoji': '👍'})
+
+    async def test_named_profile_can_set_and_remove_tapbacks(self):
+        self.profile.return_value = 'work'
+        self.source.profile = 'work'
+        self.bind(profile='work')
+        self.assertEqual(json.loads(await self.invoke({'emoji': '👍'})), {'success': True})
+        self.assertEqual(json.loads(await self.invoke({'remove': True})), {'success': True})
+        self.react.assert_awaited_once_with(chat_id='chat-A', message_id='msg-A', emoji='👍')
+        self.unreact.assert_awaited_once_with(chat_id='chat-A', message_id='msg-A')
+
+    async def test_named_profile_rejects_conflicting_routes(self):
+        self.profile.return_value = 'work'
+        for session, source in (('default', 'work'), ('work', 'default'), ('other', 'other')):
+            self.bind(profile=session)
+            self.source.profile = source
+            await self.assert_refused({'emoji': '👍'})
+            await self.assert_refused({'remove': True})
 
     async def test_no_process_environment_fallback(self):
         session_context.reset_session_vars()
@@ -87,31 +120,54 @@ class PhotonReactTest(unittest.IsolatedAsyncioTestCase):
                         HERMES_SESSION_CHAT_ID='chat-A', HERMES_SESSION_MESSAGE_ID='msg-A'):
             await self.assert_refused({'emoji': '👍'})
 
-    async def test_only_emoji_no_target_overrides(self):
+    async def test_only_emoji_or_remove_no_target_overrides(self):
         for key in ('chat_id', 'message_id', 'target', 'platform', 'profile', 'recipient'):
-            await self.assert_refused({'emoji': '👍', key: 'override'})
-        for args in ({}, None, [], {'emoji': ['👍']}, {'emoji': '👀'}, {'emoji': '👍 '}, {'emoji': '‼'}):
-            await self.assert_refused(args)
+            for args in ({'emoji': '👍', key: 'override'}, {'remove': True, key: 'override'}):
+                with self.subTest(args=args):
+                    await self.assert_refused(args)
+        for args in ({}, None, [], {'emoji': ['👍']}, {'emoji': ''}, {'emoji': ' '}, {'emoji': '👍 '},
+                     {'emoji': '\ufe0f'}, {'emoji': '\u200d'}, {'emoji': '👍\u200d'},
+                     {'emoji': 'thanks'}, {'emoji': 'ok'}, {'emoji': '👍👎'},
+                     {'emoji': '❤️❤️'}, {'emoji': 1}, {'emoji': None}, {'remove': False}, {'remove': 1},
+                     {'remove': 'true'}, {'remove': None}, {'remove': []},
+                     {'emoji': '👍', 'remove': True}, {'emoji': '👀', 'remove': True},
+                     {'emoji': '👍', 'remove': False}):
+            with self.subTest(args=args):
+                await self.assert_refused(args)
+
+    async def test_emoji_contract_accepts_single_emoji(self):
+        for emoji in ('❤️', '👍', '👎', '😂', '‼️', '❓', '👀', '👍🏽', '👩🏽‍💻', '🇯🇵', '1️⃣'):
+            with self.subTest(emoji=emoji):
+                self.assertEqual(json.loads(await self.invoke({'emoji': emoji})), {'success': True})
+                self.react.assert_awaited_once_with(chat_id='chat-A', message_id='msg-A', emoji=emoji)
+                self.unreact.assert_not_called()
+                self.react.reset_mock()
 
     async def test_grant_required(self):
         self.grant.return_value = False
         await self.assert_refused({'emoji': '👍'})
+        await self.assert_refused({'remove': True})
 
     async def test_expired_or_redirected_turn(self):
         self.event.internal = True
         await self.assert_refused({'emoji': '👍'})
+        await self.assert_refused({'remove': True})
         self.event.internal = False
         self.event.reply_anchor_override = 'other'
         await self.assert_refused({'emoji': '👍'})
+        await self.assert_refused({'remove': True})
         self.event.reply_anchor_override = None
         self.turn.clear()
         await self.assert_refused({'emoji': '👍'})
+        await self.assert_refused({'remove': True})
 
     async def test_queued_turn_uses_its_own_id(self):
         source = SessionSource(Platform('photon'), 'chat-A', message_id='msg-B')
         follow_up = MessageEvent(text='next', source=source, message_id='msg-B')
         with session_context.scoped_turn_actor(follow_up, self.turn):
             self.assertEqual(json.loads(await self.invoke({'emoji': '😂'})), {'success': True})
+            self.assertEqual(json.loads(await self.invoke({'remove': True})), {'success': True})
+        self.unreact.assert_awaited_once_with(chat_id='chat-A', message_id='msg-B')
         self.react.assert_awaited_once_with(chat_id='chat-A', message_id='msg-B', emoji='😂')
 
     async def test_queued_turn_cannot_omit_its_id(self):
@@ -124,11 +180,14 @@ class PhotonReactTest(unittest.IsolatedAsyncioTestCase):
     async def test_unavailable_adapter_or_loop(self):
         self.adapter.is_connected = False
         await self.assert_refused({'emoji': '👍'})
+        await self.assert_refused({'remove': True})
         self.adapter.is_connected = True
         self.runner._gateway_loop = None
         await self.assert_refused({'emoji': '👍'})
+        await self.assert_refused({'remove': True})
         self.live.return_value = (None, None)
         await self.assert_refused({'emoji': '👍'})
+        await self.assert_refused({'remove': True})
 
     async def test_adapter_failure_returns_only_error(self):
         for outcome in ({'success': False, 'error': 'private'}, None, {}, RuntimeError('private')):
@@ -139,6 +198,22 @@ class PhotonReactTest(unittest.IsolatedAsyncioTestCase):
             self.react.assert_awaited_once()
             self.react.reset_mock()
 
+    async def test_removal_failure_returns_only_error(self):
+        for outcome in ({'success': False, 'error': 'private'}, {'success': 1}, None, {},
+                        RuntimeError('private')):
+            with self.subTest(outcome=outcome):
+                self.unreact.side_effect = [outcome]
+                result = json.loads(await self.invoke({'remove': True}))
+                self.assertEqual(set(result), {'error'})
+                self.assertNotIn('private', result['error'])
+                self.unreact.assert_awaited_once()
+                self.react.assert_not_called()
+                self.unreact.reset_mock()
+
+    async def test_removal_without_adapter_method_is_refused(self):
+        del self.adapter.remove_reaction
+        await self.assert_refused({'remove': True})
+
     def test_registration(self):
         self.assertEqual(self.tool['name'], 'photon_react')
         self.assertEqual(self.tool['toolset'], 'photon_react')
@@ -147,7 +222,15 @@ class PhotonReactTest(unittest.IsolatedAsyncioTestCase):
         schema = self.tool['schema']
         self.assertEqual(schema['name'], 'photon_react')
         self.assertIn('[SILENT]', schema['description'])
-        self.assertEqual(schema['parameters'], {
-            'type': 'object', 'required': ['emoji'], 'additionalProperties': False,
-            'properties': {'emoji': {'type': 'string', 'enum': ['❤️', '👍', '👎', '😂', '‼️', '❓']}},
-        })
+        self.assertNotIn('default profile', schema['description'])
+        parameters = schema['parameters']
+        self.assertEqual(parameters['type'], 'object')
+        self.assertEqual(parameters['minProperties'], 1)
+        self.assertEqual(parameters['maxProperties'], 1)
+        self.assertFalse(parameters['additionalProperties'])
+        properties = parameters['properties']
+        self.assertEqual(set(properties), {'emoji', 'remove'})
+        self.assertEqual(properties['emoji']['type'], 'string')
+        self.assertNotIn('enum', properties['emoji'])
+        self.assertEqual(properties['remove']['type'], 'boolean')
+        self.assertEqual(properties['remove']['enum'], [True])

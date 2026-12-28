@@ -1,6 +1,6 @@
-name: photon-react
+name: photon-tapback
 kind: standalone
 version: 0.1.0
-description: Send an iMessage Tapback to the current message in a Photon DM.
+description: Set or remove your Tapback on the current Photon DM.
 provides_tools: [photon_react]
 capabilities: [gateway.platform_actions]
