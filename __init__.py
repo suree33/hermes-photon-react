@@ -1,14 +1,36 @@
 import json
+import re
+from unicodedata import category
 
-TAPBACKS = ("❤️", "👍", "👎", "😂", "‼️", "❓")
+from wcwidth import wcwidth
+from wcwidth.grapheme import _is_extended_pictographic, iter_graphemes
+
 DESCRIPTION = (
     "React to the current Photon DM on the default profile. "
+    "Set a Tapback with emoji or retract yours with remove=true. Never supply both. "
     "If the Tapback succeeds and no further reply is needed, respond only with [SILENT]. "
     "If it fails or the user needs an answer, reply in text."
 )
 
 
-async def _send(emoji: str, plugin_id: str) -> dict:
+def _is_single_emoji(value: object) -> bool:
+    if not isinstance(value, str) or next(iter_graphemes(value), None) != value:
+        return False
+    # Regional flags, keycaps and subdivision flags use distinct sequences.
+    if re.fullmatch(r"[🇦-🇿]{2}|[0-9#*]\ufe0f?\u20e3|🏴[\U000e0061-\U000e007a]+\U000e007f", value):
+        return True
+    for part in value.split("\u200d"):
+        if not part or not _is_extended_pictographic(ord(part[0])):
+            return False
+        # Extended_Pictographic reserves unassigned slots. wcwidth knows newer emoji than Python.
+        if category(part[0]) == "Cn" and wcwidth(part[0]) != 2:
+            return False
+        if not re.fullmatch(r"\ufe0f?[🏻-🏿]?", part[1:]):
+            return False
+    return True
+
+
+async def _send(emoji: str | None, plugin_id: str) -> dict:
     from agent.delegation_context import is_delegated_child_context
     from gateway import session_context as session
     from gateway.config import Platform
@@ -52,7 +74,10 @@ async def _send(emoji: str, plugin_id: str) -> dict:
         if not adapter.is_connected or adapter.platform != platform:
             return {"error": "photon_unavailable"}
         # Queued follow-ups bind a new event but inherit the opener's MESSAGE_ID.
-        result = await adapter.add_reaction(chat_id=chat_id, message_id=event.message_id, emoji=emoji)
+        if emoji is None:
+            result = await adapter.remove_reaction(chat_id=chat_id, message_id=event.message_id)
+        else:
+            result = await adapter.add_reaction(chat_id=chat_id, message_id=event.message_id, emoji=emoji)
         if isinstance(result, dict) and result.get("success") is True:
             return {"success": True}
         return {"error": "tapback_failed"}
@@ -62,10 +87,14 @@ async def _send(emoji: str, plugin_id: str) -> dict:
 
 def register(ctx):
     async def photon_react(args):
-        if not isinstance(args, dict) or args.keys() != {"emoji"} or args["emoji"] not in TAPBACKS:
-            return json.dumps({"error": "expected a native Tapback emoji only"})
+        if isinstance(args, dict) and args.keys() == {"emoji"} and _is_single_emoji(args["emoji"]):
+            emoji = args["emoji"]
+        elif isinstance(args, dict) and args.keys() == {"remove"} and args["remove"] is True:
+            emoji = None
+        else:
+            return json.dumps({"error": "expected a single emoji or remove=true, not both"})
         try:
-            return json.dumps(await _send(args["emoji"], ctx.plugin_id))
+            return json.dumps(await _send(emoji, ctx.plugin_id))
         except Exception:
             return json.dumps({"error": "tapback_failed"})
 
@@ -76,8 +105,18 @@ def register(ctx):
         schema={
             "name": "photon_react", "description": DESCRIPTION,
             "parameters": {
-                "type": "object", "required": ["emoji"], "additionalProperties": False,
-                "properties": {"emoji": {"type": "string", "enum": list(TAPBACKS)}},
+                "type": "object", "minProperties": 1, "maxProperties": 1, "additionalProperties": False,
+                "properties": {
+                    "emoji": {
+                        "type": "string", "minLength": 1,
+                        "description": (
+                            "One emoji, including composite emoji. Native Tapback aliases: "
+                            "❤️ love, 👍 like, 👎 dislike, 😂 laugh, ‼️ emphasize, ❓ question. "
+                            "Other emoji are sent unchanged as custom reactions."
+                        ),
+                    },
+                    "remove": {"type": "boolean", "enum": [True], "description": "Retract your Tapback."},
+                },
             },
         },
     )
