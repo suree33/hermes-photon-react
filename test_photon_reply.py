@@ -93,6 +93,11 @@ class PhotonReplyTest(PhotonFixture):
     async def test_tapback_neither_answers_nor_reserves_a_reply(self):
         pending = self.inbound()
         await self.assert_tapback_refused('msg-B')
+        for args in ({}, {'target': 'initial'}):
+            result = await self.tool['handler']({'emoji': '👍', **args})
+            self.assertEqual(json.loads(result), {'success': True})
+            self.react.assert_awaited_once_with(chat_id='chat-A', message_id='msg-A', emoji='👍')
+            self.react.reset_mock()
         await self.drain(pending)
         self.assertEqual(json.loads(await self.tool['handler']({'target': 'msg-B', 'emoji': '👍'})), {'success': True})
         self.assertNotIn('[SILENT]', (await self.send('initial'))['next'])
@@ -217,12 +222,14 @@ class PhotonReplyTest(PhotonFixture):
     async def test_wrong_sender_profile_chat_or_redacted_origin(self):
         for route in ({'user_id': 'other'}, {'chat_id': 'other'}, {'user_id': ''}, {'is_bot': True},
                       {'chat_type': 'group'}, {'profile': 'other'}, {'thread_id': 'other'}):
-            with self.subTest(route=route):
+            opener = MessageEvent(text='ok', source=self.source, message_id='msg-A')
+            with self.subTest(route=route), session_context.scoped_turn_actor(opener, self.turn):
                 await self.drain(self.inbound(**route))
                 await self.assert_tapback_refused('msg-B')
                 self.assertIn('error', await self.send('msg-B'))
         with patch('gateway.session._should_redact_pii', return_value=True):
             await self.drain(self.inbound())
+        await self.assert_tapback_refused('msg-B')
         self.assertIn('error', await self.send('initial'))
         self.reply.assert_not_called()
 

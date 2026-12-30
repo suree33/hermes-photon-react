@@ -15,7 +15,8 @@ DESCRIPTION = (
     "Set or remove your Tapback on the current Photon DM. "
     "Choose one: emoji or remove=true. "
     "Omit target for the opener. For a later message, use the exact message_id from its steered Gateway origin. "
-    "Reply in text on failure, uncertain delivery, or unanswered questions. Otherwise reply only with [SILENT]."
+    "Reply in text if the action fails, delivery is uncertain, or the user still needs an answer. "
+    "Otherwise reply only with [SILENT]."
 )
 
 
@@ -233,7 +234,7 @@ def register(ctx):
             return None
         replies = replies_for(event, turn, key, identity) if target == "initial" else turns.get(id(event))
         if (not replies or replies.turn() is not turn or not replies.current(event, key)
-                or target not in replies.targets or (len(replies.targets) < 2 and replies.pending)):
+                or target not in replies.targets):
             return None
         return replies, replies.targets[target]
 
@@ -243,9 +244,11 @@ def register(ctx):
                 match = verified_target(adapter, event, turn, target)
                 if match is None:
                     return {"error": "no_matching_photon_target"}
+                replies, mid = match
+                if len(replies.targets) < 2 and replies.pending:
+                    return {"error": "no_matching_photon_target"}
                 if runner._room_allow_silence(event.source) is not True:
                     return {"error": "allow_silence_required"}
-                replies, mid = match
                 attempt = (mid, sha256(text.encode()).digest())
                 if attempt in replies.attempted:
                     return {"error": "reply_already_attempted"}
