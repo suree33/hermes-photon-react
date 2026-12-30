@@ -14,17 +14,19 @@ from gateway.session import SessionSource
 from gateway.session_state import TurnState
 
 
-class PhotonReactTest(unittest.IsolatedAsyncioTestCase):
+class PhotonFixture(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         path = Path(__file__).with_name('__init__.py')
         self.assertTrue(path.is_file(), 'Missing plugin entry point')
         spec = importlib.util.spec_from_file_location('photon_react', path)
         plugin = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(plugin)
-        ctx = Mock(plugin_id='photon-tapback')
+        ctx = Mock(plugin_id='photon-messaging')
         plugin.register(ctx)
-        ctx.register_tool.assert_called_once()
-        self.tool = ctx.register_tool.call_args.kwargs
+        self.plugin = plugin
+        self.hooks = dict(call.args for call in ctx.register_hook.call_args_list)
+        self.tools = {call.kwargs['name']: call.kwargs for call in ctx.register_tool.call_args_list}
+        self.tool = self.tools['photon_react']
         self.invoke = self.tool['handler']
 
     async def asyncSetUp(self):
@@ -53,6 +55,8 @@ class PhotonReactTest(unittest.IsolatedAsyncioTestCase):
                       session_key='session-A', profile='', turn_event=self.event)
         session_context.set_session_vars(**{**values, **overrides})
 
+
+class PhotonReactTest(PhotonFixture):
     async def test_worker_reacts_on_gateway_loop_with_exact_ids(self):
         async def send(**kwargs):
             self.assertIs(asyncio.get_running_loop(), self.loop)
@@ -61,7 +65,7 @@ class PhotonReactTest(unittest.IsolatedAsyncioTestCase):
         self.react.side_effect = send
         result = await asyncio.to_thread(lambda: asyncio.run(self.invoke({'emoji': '❤️'})))
         self.assertEqual(json.loads(result), {'success': True})
-        self.grant.assert_called_once_with('photon-tapback', 'gateway.platform_actions')
+        self.grant.assert_called_once_with('photon-messaging', 'gateway.platform_actions')
         self.live.assert_called_once_with(Platform('photon'), 'chat-A')
         self.react.assert_awaited_once_with(chat_id='chat-A', message_id='msg-A', emoji='❤️')
         self.unreact.assert_not_called()
@@ -75,7 +79,7 @@ class PhotonReactTest(unittest.IsolatedAsyncioTestCase):
         self.unreact.side_effect = remove
         result = await asyncio.to_thread(lambda: asyncio.run(self.invoke({'remove': True})))
         self.assertEqual(json.loads(result), {'success': True})
-        self.grant.assert_called_once_with('photon-tapback', 'gateway.platform_actions')
+        self.grant.assert_called_once_with('photon-messaging', 'gateway.platform_actions')
         self.live.assert_called_once_with(Platform('photon'), 'chat-A')
         self.unreact.assert_awaited_once_with(chat_id='chat-A', message_id='msg-A')
         self.react.assert_not_called()
