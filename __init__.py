@@ -78,13 +78,13 @@ async def _live_dm(plugin_id, action) -> dict:
             return {"error": "ambiguous_photon_target"}
         if not adapter.is_connected or adapter.platform != platform:
             return {"error": "photon_unavailable"}
-        return await action(runner, adapter, event)
+        return await action(runner, adapter, event, state.turn)
 
     return await _dispatch_on_gateway_loop(runner, dispatch, "Photon gateway unavailable")
 
 
 async def _react(emoji: str | None, plugin_id: str) -> dict:
-    async def react(_runner, adapter, event):
+    async def react(_runner, adapter, event, _turn):
         chat_id = event.source.chat_id
         if emoji is None:
             result = await adapter.remove_reaction(chat_id=chat_id, message_id=event.message_id)
@@ -98,9 +98,10 @@ async def _react(emoji: str | None, plugin_id: str) -> dict:
 
 
 REPLY_DESCRIPTION = (
-    "For distinct topics in one Photon DM turn, send one native reply per message. "
+    "Send one native reply per message for distinct topics in one Photon DM turn. "
+    "Answer a single topic normally unless the user explicitly requests a native reply. "
     "Use target='initial' for the opener or the exact message_id from a steered Gateway message origin. "
-    "Answer a single topic normally. Never retry or repeat sent answers; follow the result's next step."
+    "Never retry or repeat sent answers; follow the result's next step."
 )
 
 
@@ -171,7 +172,15 @@ def register(ctx):
     from gateway import session_context as session
 
     turns = {}
+    unmatched_drains = weakref.WeakValueDictionary()
     lock = Lock()  # Gateway ingress and the agent's drain hook run on different threads.
+
+    def replies_for(opener, turn, key, identity):
+        replies = turns.get(id(opener))
+        if replies is None and len(turns) < 128 and id(opener) not in unmatched_drains:
+            replies = turns[id(opener)] = _Replies(key, turn, identity, opener)
+            weakref.finalize(opener, turns.pop, id(opener), None)
+        return replies
 
     def pre_gateway_dispatch(event, gateway, **kwargs):
         from gateway.platforms.event import MessageType
@@ -196,23 +205,22 @@ def register(ctx):
         if len(lines) != 3 or json.loads(lines[1]).get("message_id") != event.message_id:
             return
         with lock:
-            replies = turns.get(id(opener))
-            if replies is None:
-                if len(turns) >= 128:
-                    return
-                replies = turns[id(opener)] = _Replies(key, state.turn, identity, opener)
-                weakref.finalize(opener, turns.pop, id(opener), None)
-            if len(replies.pending) + len(replies.targets) < 64:
+            replies = replies_for(opener, state.turn, key, identity)
+            if replies is not None and len(replies.pending) + len(replies.targets) < 64:
                 replies.pending[sha256(envelope.encode()).digest()] = event.message_id
 
     def on_steer_drained(session_id, turn_id, platform, text, **kwargs):
         from agent.delegation_context import is_delegated_child_context
 
         event = session._SESSION_TURN_EVENT.get()
+        if platform != "photon" or event is None or is_delegated_child_context():
+            return
         with lock:
             replies = turns.get(id(event))
-            if (platform != "photon" or not replies or not replies.current(event, session.bound_session_key())
-                    or is_delegated_child_context()):
+            if replies is None:
+                unmatched_drains[id(event)] = event
+                return
+            if not replies.current(event, session.bound_session_key()):
                 return
             agent = replies.turn().agent
             if not session_id or not turn_id or session_id != agent.session_id or turn_id != agent._current_turn_id:
@@ -230,13 +238,18 @@ def register(ctx):
     ctx.register_hook("on_steer_drained", on_steer_drained)
 
     async def photon_reply(args):
-        async def send(runner, adapter, event):
+        async def send(runner, adapter, event, turn):
+            key = session.bound_session_key()
             with lock:
-                replies = turns.get(id(event))
-                if (not replies or not replies.current(event, session.bound_session_key())
+                identity = _identity(event)
+                if (not identity or not getattr(turn.agent, "_current_turn_id", None)
                         or event.source._transport_adapter_ref() is not adapter
-                        or session.bound_session_env("HERMES_SESSION_ACTOR_ID") != event.sender_id()
-                        or len(replies.targets) < 2 or args["target"] not in replies.targets):
+                        or session.bound_session_env("HERMES_SESSION_ACTOR_ID") != event.sender_id()):
+                    return {"error": "no_matching_photon_target"}
+                replies = (replies_for(event, turn, key, identity) if args["target"] == "initial"
+                           else turns.get(id(event)))
+                if (not replies or not replies.current(event, key) or args["target"] not in replies.targets
+                        or (len(replies.targets) < 2 and replies.pending)):
                     return {"error": "no_matching_photon_target"}
                 if runner._room_allow_silence(event.source) is not True:
                     return {"error": "allow_silence_required"}

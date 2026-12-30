@@ -68,8 +68,34 @@ class PhotonReplyTest(PhotonFixture):
     async def send(self, target, text='answer'):
         return json.loads(await self.invoke({'text': text, 'target': target}))
 
-    async def test_only_drained_turn_can_answer_initial_and_steer(self):
+    async def test_initial_can_answer_a_single_dm_once(self):
+        for target in ('msg-A', 'other'):
+            self.assertEqual((await self.send(target))['error'], 'no_matching_photon_target')
+        result = await asyncio.to_thread(lambda: asyncio.run(self.send('initial')))
+        self.assertTrue(result.get('success'), result)
+        self.assertIn('[SILENT]', result['next'])
+        self.assertEqual((await self.send('initial'))['error'], 'reply_already_attempted')
+        self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-A', 'answer')
+
+    async def test_single_dm_requires_the_live_actor_adapter_and_turn(self):
+        for obj, field, value in ((self.source, 'is_bot', True), (self.source, 'shared_session', True),
+                                  (self.source, 'thread_id', 'other'), (self.source, 'profile', 'other'),
+                                  (self.source, '_transport_adapter_ref', lambda: object()),
+                                  (self.agent, '_current_turn_id', None), (self.turn, 'event', None)):
+            with self.subTest(field=field), patch.object(obj, field, value):
+                self.assertIn('error', await self.send('initial'))
+        self.bind(user_id='other')
         self.assertIn('error', await self.send('initial'))
+        self.reply.assert_not_called()
+        self.bind(user_id='sender')
+        self.assertTrue((await self.send('initial')).get('success'))
+
+    async def test_unmatched_first_drain_cannot_be_treated_as_a_single_dm(self):
+        await self.drain('unverified')
+        self.assertEqual((await self.send('initial'))['error'], 'no_matching_photon_target')
+        self.reply.assert_not_called()
+
+    async def test_steer_requires_a_drain_before_either_reply(self):
         runner, key = self.runner, 'session-A'
         adapter = self.adapter = object.__new__(PhotonAdapter)
         BasePlatformAdapter.__init__(adapter, PlatformConfig(), self.source.platform)
@@ -98,6 +124,7 @@ class PhotonReplyTest(PhotonFixture):
         adapter._busy_session_handler.assert_not_called()
         adapter.send.assert_not_called()
         runner._busy_interrupt_and_ack.assert_awaited_once()
+        self.assertIn('error', await self.send('initial'))
         self.assertIn('error', await self.send('msg-B'))
         self.reply.assert_not_called()
         await self.drain()
