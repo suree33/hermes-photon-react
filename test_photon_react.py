@@ -124,8 +124,8 @@ class PhotonReactTest(PhotonFixture):
                         HERMES_SESSION_CHAT_ID='chat-A', HERMES_SESSION_MESSAGE_ID='msg-A'):
             await self.assert_refused({'emoji': '👍'})
 
-    async def test_only_emoji_or_remove_no_target_overrides(self):
-        for key in ('chat_id', 'message_id', 'target', 'platform', 'profile', 'recipient'):
+    async def test_only_emoji_or_remove_no_destination_overrides(self):
+        for key in ('chat_id', 'message_id', 'platform', 'profile', 'recipient'):
             for args in ({'emoji': '👍', key: 'override'}, {'remove': True, key: 'override'}):
                 with self.subTest(args=args):
                     await self.assert_refused(args)
@@ -135,9 +135,16 @@ class PhotonReactTest(PhotonFixture):
                      {'emoji': '❤️❤️'}, {'emoji': 1}, {'emoji': None}, {'remove': False}, {'remove': 1},
                      {'remove': 'true'}, {'remove': None}, {'remove': []},
                      {'emoji': '👍', 'remove': True}, {'emoji': '👀', 'remove': True},
-                     {'emoji': '👍', 'remove': False}):
+                     {'emoji': '👍', 'remove': False}, {'target': 'initial'},
+                     {'emoji': '👍', 'remove': True, 'target': 'initial'}):
             with self.subTest(args=args):
                 await self.assert_refused(args)
+
+    async def test_malformed_target_never_falls_back_to_opener(self):
+        for target in (None, False, 1, [], {}, '', '  ', ' initial', 'initial ', 'override'):
+            with self.subTest(target=target):
+                await self.assert_refused({'emoji': '👍', 'target': target})
+                await self.assert_refused({'remove': True, 'target': target})
 
     async def test_emoji_contract_accepts_single_emoji(self):
         for emoji in ('❤️', '👍', '👎', '😂', '‼️', '❓', '👀', '👍🏽', '👩🏽‍💻', '🇯🇵', '1️⃣'):
@@ -230,10 +237,13 @@ class PhotonReactTest(PhotonFixture):
         parameters = schema['parameters']
         self.assertEqual(parameters['type'], 'object')
         self.assertEqual(parameters['minProperties'], 1)
-        self.assertEqual(parameters['maxProperties'], 1)
+        self.assertEqual(parameters['maxProperties'], 2)
+        self.assertNotIn('target', parameters.get('required', []))
         self.assertFalse(parameters['additionalProperties'])
         properties = parameters['properties']
-        self.assertEqual(set(properties), {'emoji', 'remove'})
+        self.assertEqual(set(properties), {'emoji', 'remove', 'target'})
+        self.assertEqual(properties['target']['type'], 'string')
+        self.assertEqual(properties['target']['minLength'], 1)
         self.assertEqual(properties['emoji']['type'], 'string')
         self.assertNotIn('enum', properties['emoji'])
         self.assertEqual(properties['remove']['type'], 'boolean')

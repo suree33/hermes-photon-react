@@ -14,7 +14,8 @@ from wcwidth.grapheme import _is_extended_pictographic, iter_graphemes
 DESCRIPTION = (
     "Set or remove your Tapback on the current Photon DM. "
     "Choose one: emoji or remove=true. "
-    "Reply in text if the action fails or the user needs an answer. Otherwise reply only with [SILENT]."
+    "Omit target for the opener. For a later message, use the exact message_id from its steered Gateway origin. "
+    "Reply in text on failure, uncertain delivery, or unanswered questions. Otherwise reply only with [SILENT]."
 )
 
 
@@ -83,25 +84,11 @@ async def _live_dm(plugin_id, action) -> dict:
     return await _dispatch_on_gateway_loop(runner, dispatch, "Photon gateway unavailable")
 
 
-async def _react(emoji: str | None, plugin_id: str) -> dict:
-    async def react(_runner, adapter, event, _turn):
-        chat_id = event.source.chat_id
-        if emoji is None:
-            result = await adapter.remove_reaction(chat_id=chat_id, message_id=event.message_id)
-        else:
-            result = await adapter.add_reaction(chat_id=chat_id, message_id=event.message_id, emoji=emoji)
-        if isinstance(result, dict) and result.get("success") is True:
-            return {"success": True}
-        return {"error": "tapback_failed"}
-
-    return await _live_dm(plugin_id, react)
-
-
 REPLY_DESCRIPTION = (
-    "Send one native reply per message for distinct topics in one Photon DM turn. "
+    "Send native replies for separate topics or distinct follow-ups to the same message in this Photon DM turn. "
     "Answer a single topic normally unless the user explicitly requests a native reply. "
     "Use target='initial' for the opener or the exact message_id from a steered Gateway message origin. "
-    "Never retry or repeat sent answers; follow the result's next step."
+    "Never retry or repeat an attempted answer; follow the result's next step."
 )
 
 
@@ -237,38 +224,43 @@ def register(ctx):
     ctx.register_hook("pre_gateway_dispatch", pre_gateway_dispatch)
     ctx.register_hook("on_steer_drained", on_steer_drained)
 
+    def verified_target(adapter, event, turn, target):
+        key = session.bound_session_key()
+        identity = _identity(event)
+        if (not identity or not getattr(turn.agent, "_current_turn_id", None)
+                or event.source._transport_adapter_ref() is not adapter
+                or session.bound_session_env("HERMES_SESSION_ACTOR_ID") != event.sender_id()):
+            return None
+        replies = replies_for(event, turn, key, identity) if target == "initial" else turns.get(id(event))
+        if (not replies or replies.turn() is not turn or not replies.current(event, key)
+                or target not in replies.targets or (len(replies.targets) < 2 and replies.pending)):
+            return None
+        return replies, replies.targets[target]
+
     async def photon_reply(args):
         async def send(runner, adapter, event, turn):
-            key = session.bound_session_key()
             with lock:
-                identity = _identity(event)
-                if (not identity or not getattr(turn.agent, "_current_turn_id", None)
-                        or event.source._transport_adapter_ref() is not adapter
-                        or session.bound_session_env("HERMES_SESSION_ACTOR_ID") != event.sender_id()):
-                    return {"error": "no_matching_photon_target"}
-                replies = (replies_for(event, turn, key, identity) if args["target"] == "initial"
-                           else turns.get(id(event)))
-                if (not replies or not replies.current(event, key) or args["target"] not in replies.targets
-                        or (len(replies.targets) < 2 and replies.pending)):
+                match = verified_target(adapter, event, turn, target)
+                if match is None:
                     return {"error": "no_matching_photon_target"}
                 if runner._room_allow_silence(event.source) is not True:
                     return {"error": "allow_silence_required"}
-                mid = replies.targets[args["target"]]
-                if mid in replies.attempted:
+                replies, mid = match
+                attempt = (mid, sha256(text.encode()).digest())
+                if attempt in replies.attempted:
                     return {"error": "reply_already_attempted"}
-                replies.attempted.add(mid)
-            sent = await _reply(adapter, event.source.chat_id, event.sender_id(), mid, args["text"])
+                replies.attempted.add(attempt)
+            sent = await _reply(adapter, event.source.chat_id, event.sender_id(), mid, text)
             if not isinstance(sent, str) or not sent.strip():
                 return {"error": "reply_unconfirmed"}
             with lock:
-                replies.delivered.add(mid)
-                done = (len(replies.delivered) == len(replies.targets)
-                        and replies.current(event, session.bound_session_key())
-                        and runner._room_allow_silence(event.source) is True)
-                if done:
-                    guidance = "Handle any new messages first. If nothing is unanswered, return only [SILENT]."
-                elif replies.attempted != replies.delivered:
+                replies.delivered.add(attempt)
+                answered = {message_id for message_id, _ in replies.delivered}
+                if replies.attempted != replies.delivered:
                     guidance = "Check all results. Report uncertain delivery without repeating it. Answer only unattempted topics."
+                elif (answered == set(replies.targets.values()) and replies.current(event, session.bound_session_key())
+                      and runner._room_allow_silence(event.source) is True):
+                    guidance = "Handle any new messages first. If nothing is unanswered, return only [SILENT]."
                 else:
                     guidance = "Answer only unattempted topics."
             return {"success": True, "next": guidance}
@@ -277,6 +269,7 @@ def register(ctx):
                 or not all(isinstance(v, str) and v.strip() for v in args.values())):
             result = {"error": "invalid_reply_arguments"}
         else:
+            target, text = args["target"], args["text"]
             try:
                 result = await _live_dm(ctx.plugin_id, send)
             except Exception:
@@ -299,14 +292,38 @@ def register(ctx):
     )
 
     async def photon_react(args):
-        if isinstance(args, dict) and args.keys() == {"emoji"} and _is_single_emoji(args["emoji"]):
+        if not isinstance(args, dict):
+            return json.dumps({"error": "invalid_reaction_arguments"})
+        target = args.get("target")
+        if "target" in args and (not isinstance(target, str) or not target.strip()):
+            return json.dumps({"error": "invalid_reaction_arguments"})
+        action = args.keys() - {"target"}
+        if action == {"emoji"} and _is_single_emoji(args["emoji"]):
             emoji = args["emoji"]
-        elif isinstance(args, dict) and args.keys() == {"remove"} and args["remove"] is True:
+        elif action == {"remove"} and args["remove"] is True:
             emoji = None
         else:
             return json.dumps({"error": "Pass one emoji in emoji or set remove=true."})
+
+        async def react(_runner, adapter, event, turn):
+            mid = event.message_id
+            if target is not None:
+                with lock:
+                    match = verified_target(adapter, event, turn, target)
+                    if match is None:
+                        return {"error": "no_matching_photon_target"}
+                    _, mid = match
+            chat_id = event.source.chat_id
+            if emoji is None:
+                result = await adapter.remove_reaction(chat_id=chat_id, message_id=mid)
+            else:
+                result = await adapter.add_reaction(chat_id=chat_id, message_id=mid, emoji=emoji)
+            if isinstance(result, dict) and result.get("success") is True:
+                return {"success": True}
+            return {"error": "tapback_failed"}
+
         try:
-            return json.dumps(await _react(emoji, ctx.plugin_id))
+            return json.dumps(await _live_dm(ctx.plugin_id, react))
         except Exception:
             return json.dumps({"error": "tapback_failed"})
 
@@ -317,8 +334,12 @@ def register(ctx):
         schema={
             "name": "photon_react", "description": DESCRIPTION,
             "parameters": {
-                "type": "object", "minProperties": 1, "maxProperties": 1, "additionalProperties": False,
+                "type": "object", "minProperties": 1, "maxProperties": 2, "additionalProperties": False,
                 "properties": {
+                    "target": {
+                        "type": "string", "minLength": 1,
+                        "description": "Omit for the opener. Explicit targets must be 'initial' or a verified steered message_id.",
+                    },
                     "emoji": {
                         "type": "string", "minLength": 1,
                         "description": "One emoji. ❤️ 👍 👎 😂 ‼️ ❓ become native Tapbacks. Others are custom reactions.",
