@@ -138,17 +138,6 @@ class _Replies:
                 and _identity(event) == self.identity and event.message_id == self.targets.get("initial"))
 
 
-def _unredacted_steer(gateway, event):
-    text = event.get_command_args() if event.get_command() else event.text
-    if not text.strip():
-        return None
-    envelope = gateway._steer_text_with_origin(text.strip(), event)
-    lines = envelope.split("\n", 2)
-    if len(lines) == 3 and json.loads(lines[1]).get("message_id") == event.message_id:
-        return envelope
-    return None
-
-
 async def _reply(adapter, chat_id, sender_id, message_id, text) -> str:
     from plugins.platforms.photon.adapter import _record_sent_text_async
     from plugins.platforms.photon.sidecar_paths import _sidecar_dir
@@ -188,8 +177,10 @@ def register(ctx):
         from gateway.platforms.event import MessageType
 
         identity = _identity(event)
-        if (not identity or event.message_type != MessageType.TEXT or event.media_urls or event.media_types
-                or event.get_command() not in (None, "steer")):
+        if not identity or event.message_type != MessageType.TEXT or event.media_urls or event.media_types:
+            return
+        command = event.get_command()
+        if command not in (None, "steer"):
             return
         key = gateway._session_key_for_source(event.source)
         state = gateway._peek_session_state(key)
@@ -197,8 +188,12 @@ def register(ctx):
         if (not opener or not getattr(state.turn.agent, "_current_turn_id", None)
                 or _identity(opener) != identity or event.message_id == opener.message_id):
             return
-        envelope = _unredacted_steer(gateway, event)
-        if not envelope:
+        text = (event.get_command_args() if command == "steer" else event.text).strip()
+        if not text:
+            return
+        envelope = gateway._steer_text_with_origin(text, event)
+        lines = envelope.split("\n", 2)
+        if len(lines) != 3 or json.loads(lines[1]).get("message_id") != event.message_id:
             return
         with lock:
             replies = turns.get(id(opener))
