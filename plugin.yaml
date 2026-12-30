@@ -1,6 +1,7 @@
-name: photon-tapback
+name: photon-messaging
 kind: standalone
-version: 0.1.0
-description: Set or remove your Tapback on the current Photon DM.
-provides_tools: [photon_react]
+version: 0.2.0
+description: Tapbacks and per-message replies in the current Photon DM.
+provides_tools: [photon_react, photon_reply]
+provides_hooks: [pre_gateway_dispatch, on_steer_drained]
 capabilities: [gateway.platform_actions]

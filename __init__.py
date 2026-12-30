@@ -1,5 +1,11 @@
+import asyncio
 import json
 import re
+import subprocess
+import weakref
+from hashlib import sha256
+from pathlib import Path
+from threading import Lock
 from unicodedata import category
 
 from wcwidth import wcwidth
@@ -29,7 +35,7 @@ def _is_single_emoji(value: object) -> bool:
     return True
 
 
-async def _send(emoji: str | None, plugin_id: str) -> dict:
+async def _live_dm(plugin_id, action) -> dict:
     from agent.delegation_context import is_delegated_child_context
     from gateway import session_context as session
     from gateway.config import Platform
@@ -58,21 +64,28 @@ async def _send(emoji: str | None, plugin_id: str) -> dict:
     if adapter is None or not getattr(runner, "_gateway_loop", None):
         return {"error": "photon_unavailable"}
 
-    async def react():
+    async def dispatch():
         # A worker may retain a copied context after the session has moved on.
         state = runner._peek_session_state(key)
         if state is None or state.turn.running_event() is not event:
             return {"error": "turn_expired"}
         source = event.source
         if (source.platform != platform or source.chat_type != "dm" or source.chat_id != chat_id
-                or source.profile not in (None, "", profile)
+                or source.profile not in (None, "", profile) or source.profile_route_rejected or event.user_id == ""
                 or not isinstance(event.message_id, str) or not event.message_id.strip()
                 or event.message_id != source.message_id or event.reply_anchor_override
                 or (state.turn.follow_up_event is not event and message_id != event.message_id)):
             return {"error": "ambiguous_photon_target"}
         if not adapter.is_connected or adapter.platform != platform:
             return {"error": "photon_unavailable"}
-        # Queued follow-ups bind a new event but inherit the opener's MESSAGE_ID.
+        return await action(runner, adapter, event)
+
+    return await _dispatch_on_gateway_loop(runner, dispatch, "Photon gateway unavailable")
+
+
+async def _react(emoji: str | None, plugin_id: str) -> dict:
+    async def react(_runner, adapter, event):
+        chat_id = event.source.chat_id
         if emoji is None:
             result = await adapter.remove_reaction(chat_id=chat_id, message_id=event.message_id)
         else:
@@ -81,10 +94,188 @@ async def _send(emoji: str | None, plugin_id: str) -> dict:
             return {"success": True}
         return {"error": "tapback_failed"}
 
-    return await _dispatch_on_gateway_loop(runner, react, "photon_react: gateway unavailable")
+    return await _live_dm(plugin_id, react)
+
+
+REPLY_DESCRIPTION = (
+    "For distinct topics in one Photon DM turn, send one native reply per message. "
+    "Use target='initial' for the opener or the exact message_id from a steered Gateway message origin. "
+    "Answer a single topic normally. Never retry or repeat sent answers; follow the result's next step."
+)
+
+
+def _identity(event):
+    from hermes_cli.profiles import get_active_profile_name
+
+    source = event.source
+    if (event.internal or event.reply_anchor_override or source.is_bot or source.profile_route_rejected
+            or source.platform.value != "photon" or source.chat_type != "dm"
+            or source.detached_route or source.shared_session or source.thread_id or event.message_id == "initial"
+            or not source._transport_adapter_ref or source._transport_adapter_ref() is None
+            or not all(isinstance(v, str) and v.strip() for v in (source.chat_id, source.user_id, event.message_id))
+            or event.sender_id() != source.user_id or event.message_id != source.message_id):
+        return None
+    return (source.profile or get_active_profile_name(), source.chat_id, source.user_id,
+            source.user_id_alt, source.scope_id, source.parent_chat_id, source._transport_adapter_ref)
+
+
+class _Replies:
+    def __init__(self, key, turn, identity, opener):
+        self.key = key
+        self.turn = weakref.ref(turn)
+        self.turn_id = turn.agent._current_turn_id
+        self.identity = identity
+        self.invalidated = False
+        self.pending = {}
+        self.targets = {"initial": opener.message_id}
+        self.attempted = set()
+        self.delivered = set()
+
+    def current(self, event, key):
+        turn = self.turn()
+        return (not self.invalidated and turn is not None and turn.running_event() is event and key == self.key
+                and self.turn_id == getattr(turn.agent, "_current_turn_id", None)
+                and _identity(event) == self.identity and event.message_id == self.targets.get("initial"))
+
+
+def _unredacted_steer(gateway, event):
+    text = event.get_command_args() if event.get_command() else event.text
+    if not text.strip():
+        return None
+    envelope = gateway._steer_text_with_origin(text.strip(), event)
+    lines = envelope.split("\n", 2)
+    if len(lines) == 3 and json.loads(lines[1]).get("message_id") == event.message_id:
+        return envelope
+    return None
+
+
+async def _reply(adapter, chat_id, sender_id, message_id, text) -> str:
+    from plugins.platforms.photon.sidecar_paths import _sidecar_dir
+
+    sidecar = _sidecar_dir()
+    if not (sidecar / "node_modules" / "spectrum-ts").is_dir():
+        raise RuntimeError("Photon SDK not installed")
+    payload = {
+        "projectId": adapter._project_id, "projectSecret": adapter._project_secret,
+        "chatId": chat_id, "senderId": sender_id, "messageId": message_id, "text": text,
+    }
+    result = await asyncio.to_thread(
+        subprocess.run, [adapter._node_bin, str(Path(__file__).resolve().with_name("reply.mjs"))],
+        cwd=sidecar, env={}, input=json.dumps(payload).encode(), timeout=20, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    receipt = result.stdout.decode().strip()
+    if not receipt or len(receipt.split()) != 1:
+        raise ValueError("Missing Photon receipt")
+    adapter._record_sent_message(receipt)
+    return receipt
 
 
 def register(ctx):
+    from gateway import session_context as session
+
+    turns = {}
+    lock = Lock()  # Gateway ingress and the agent's drain hook run on different threads.
+
+    def pre_gateway_dispatch(event, gateway, **kwargs):
+        from gateway.platforms.event import MessageType
+
+        identity = _identity(event)
+        if (not identity or event.message_type != MessageType.TEXT or event.media_urls or event.media_types
+                or event.get_command() not in (None, "steer")):
+            return
+        key = gateway._session_key_for_source(event.source)
+        state = gateway._peek_session_state(key)
+        opener = state.turn.running_event() if state else None
+        if (not opener or not getattr(state.turn.agent, "_current_turn_id", None)
+                or _identity(opener) != identity or event.message_id == opener.message_id):
+            return
+        envelope = _unredacted_steer(gateway, event)
+        if not envelope:
+            return
+        with lock:
+            replies = turns.get(id(opener))
+            if replies is None:
+                if len(turns) >= 128:
+                    return
+                replies = turns[id(opener)] = _Replies(key, state.turn, identity, opener)
+                weakref.finalize(opener, turns.pop, id(opener), None)
+            if len(replies.pending) + len(replies.targets) < 64:
+                replies.pending[sha256(envelope.encode()).digest()] = event.message_id
+
+    def on_steer_drained(session_id, turn_id, platform, text, **kwargs):
+        from agent.delegation_context import is_delegated_child_context
+
+        event = session._SESSION_TURN_EVENT.get()
+        with lock:
+            replies = turns.get(id(event))
+            if (platform != "photon" or not replies or not replies.current(event, session.bound_session_key())
+                    or is_delegated_child_context()):
+                return
+            agent = replies.turn().agent
+            if not session_id or not turn_id or session_id != agent.session_id or turn_id != agent._current_turn_id:
+                return
+            drained, parts = getattr(agent, "_steer_last_drain", (None, None))
+            if drained != text or not parts:
+                return
+            ids = [replies.pending.pop(sha256(part.text.encode()).digest(), None) for part in parts]
+            if not all(ids) or len(set(ids)) != len(ids):
+                replies.invalidated = True
+                return
+            replies.targets.update((mid, mid) for mid in ids)
+
+    ctx.register_hook("pre_gateway_dispatch", pre_gateway_dispatch)
+    ctx.register_hook("on_steer_drained", on_steer_drained)
+
+    async def photon_reply(args):
+        async def send(runner, adapter, event):
+            with lock:
+                replies = turns.get(id(event))
+                if (not replies or not replies.current(event, session.bound_session_key())
+                        or event.source._transport_adapter_ref() is not adapter
+                        or session.bound_session_env("HERMES_SESSION_ACTOR_ID") != event.sender_id()
+                        or len(replies.targets) < 2 or args["target"] not in replies.targets):
+                    return {"error": "no_matching_photon_target"}
+                if runner._room_allow_silence(event.source) is not True:
+                    return {"error": "allow_silence_required"}
+                mid = replies.targets[args["target"]]
+                if mid in replies.attempted:
+                    return {"error": "reply_already_attempted"}
+                replies.attempted.add(mid)
+            sent = await _reply(adapter, event.source.chat_id, event.sender_id(), mid, args["text"])
+            if not isinstance(sent, str) or not sent.strip():
+                return {"error": "reply_unconfirmed"}
+            with lock:
+                replies.delivered.add(mid)
+                done = (len(replies.delivered) == len(replies.targets)
+                        and replies.current(event, session.bound_session_key())
+                        and runner._room_allow_silence(event.source) is True)
+            return {"success": True, "next": "Return only [SILENT]." if done else "Answer remaining messages."}
+
+        if (not isinstance(args, dict) or args.keys() != {"text", "target"}
+                or not all(isinstance(v, str) and v.strip() for v in args.values())):
+            result = {"error": "invalid_reply_arguments"}
+        else:
+            try:
+                result = await _live_dm(ctx.plugin_id, send)
+            except Exception:
+                result = {"error": "reply_unconfirmed"}
+        if "error" in result:
+            result["next"] = "Report the issue in text. Do not retry or repeat sent answers. Answer only unsent topics."
+        return json.dumps(result)
+
+    ctx.register_tool(
+        name="photon_reply", toolset="photon_reply", handler=photon_reply,
+        is_async=True, strict_args=True, default_platforms=("photon",), description=REPLY_DESCRIPTION,
+        schema={
+            "name": "photon_reply", "description": REPLY_DESCRIPTION,
+            "parameters": {
+                "type": "object", "required": ["text", "target"], "additionalProperties": False,
+                "properties": {key: {"type": "string", "minLength": 1} for key in ("text", "target")},
+            },
+        },
+    )
+
     async def photon_react(args):
         if isinstance(args, dict) and args.keys() == {"emoji"} and _is_single_emoji(args["emoji"]):
             emoji = args["emoji"]
@@ -93,7 +284,7 @@ def register(ctx):
         else:
             return json.dumps({"error": "Pass one emoji in emoji or set remove=true."})
         try:
-            return json.dumps(await _send(emoji, ctx.plugin_id))
+            return json.dumps(await _react(emoji, ctx.plugin_id))
         except Exception:
             return json.dumps({"error": "tapback_failed"})
 
