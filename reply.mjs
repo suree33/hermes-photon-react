@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 
@@ -30,15 +30,14 @@ async function reply({ projectId, projectSecret, chatId, senderId, messageId, te
         typeof sent.id !== 'string' || !sent.id.trim() || /[\r\n]/.test(sent.id)) {
       throw new Error();
     }
-    return sent.id;
+    writeSync(1, JSON.stringify({ sentMessageId: sent.id }));
   } finally {
     await app.stop();
   }
 }
 
 try {
-  const id = await reply(JSON.parse(readFileSync(0, 'utf8')));
-  process.stdout.write(`${id}\n`);
+  await reply(JSON.parse(readFileSync(0, 'utf8')));
 } catch {
   process.stderr.write('Photon reply failed\n');
   process.exitCode = 1;

@@ -150,6 +150,7 @@ def _unredacted_steer(gateway, event):
 
 
 async def _reply(adapter, chat_id, sender_id, message_id, text) -> str:
+    from plugins.platforms.photon.adapter import _record_sent_text_async
     from plugins.platforms.photon.sidecar_paths import _sidecar_dir
 
     sidecar = _sidecar_dir()
@@ -159,15 +160,21 @@ async def _reply(adapter, chat_id, sender_id, message_id, text) -> str:
         "projectId": adapter._project_id, "projectSecret": adapter._project_secret,
         "chatId": chat_id, "senderId": sender_id, "messageId": message_id, "text": text,
     }
-    result = await asyncio.to_thread(
-        subprocess.run, [adapter._node_bin, str(Path(__file__).resolve().with_name("reply.mjs"))],
-        cwd=sidecar, env={}, input=json.dumps(payload).encode(), timeout=20, check=True,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    )
-    receipt = result.stdout.decode().strip()
-    if not receipt or len(receipt.split()) != 1:
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run, [adapter._node_bin, str(Path(__file__).resolve().with_name("reply.mjs"))],
+            cwd=sidecar, env={}, input=json.dumps(payload).encode(), timeout=20, check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        output = result.stdout
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+        # The SDK may fail to stop after confirming a send.
+        output = exc.stdout
+    receipt = json.loads(output or b"{}")["sentMessageId"]
+    if not isinstance(receipt, str) or not receipt.strip():
         raise ValueError("Missing Photon receipt")
     adapter._record_sent_message(receipt)
+    await _record_sent_text_async(chat_id, receipt, text)
     return receipt
 
 
@@ -250,7 +257,13 @@ def register(ctx):
                 done = (len(replies.delivered) == len(replies.targets)
                         and replies.current(event, session.bound_session_key())
                         and runner._room_allow_silence(event.source) is True)
-            return {"success": True, "next": "Return only [SILENT]." if done else "Answer remaining messages."}
+                if done:
+                    guidance = "Handle any new messages first. If nothing is unanswered, return only [SILENT]."
+                elif replies.attempted != replies.delivered:
+                    guidance = "Check all results. Report uncertain delivery without repeating it. Answer only unattempted topics."
+                else:
+                    guidance = "Answer only unattempted topics."
+            return {"success": True, "next": guidance}
 
         if (not isinstance(args, dict) or args.keys() != {"text", "target"}
                 or not all(isinstance(v, str) and v.strip() for v in args.values())):
@@ -261,7 +274,8 @@ def register(ctx):
             except Exception:
                 result = {"error": "reply_unconfirmed"}
         if "error" in result:
-            result["next"] = "Report the issue in text. Do not retry or repeat sent answers. Answer only unsent topics."
+            result["next"] = ("Report the issue in text. Never retry or repeat an attempted answer, "
+                              "even if delivery is uncertain. Answer unattempted topics normally.")
         return json.dumps(result)
 
     ctx.register_tool(

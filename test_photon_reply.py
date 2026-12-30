@@ -3,6 +3,7 @@ import contextlib
 import contextvars
 import json
 import subprocess
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
@@ -10,10 +11,13 @@ from unittest.mock import AsyncMock, Mock, call, patch
 from agent.delegation_context import delegated_child_context
 from agent.interrupt_control import InterruptControlMixin, notify_steer_drained
 from gateway import session_context
+from gateway.config import PlatformConfig
+from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from hermes_cli.plugins import PluginManager
+from plugins.platforms.photon.adapter import PhotonAdapter
 
 from test_photon_react import PhotonFixture
 
@@ -66,11 +70,34 @@ class PhotonReplyTest(PhotonFixture):
 
     async def test_only_drained_turn_can_answer_initial_and_steer(self):
         self.assertIn('error', await self.send('initial'))
-        source = SessionSource(self.source.platform, 'chat-A', message_id='msg-B', user_id='sender')
-        source._transport_adapter_ref = self.source._transport_adapter_ref
-        event = MessageEvent(text='  next  ', source=source, message_id='msg-B')
-        self.assertIs(await self.runner._hm_pre_gateway_dispatch_hook(event, source), event)
-        self.assertTrue(await self.runner._hm_busy_preempt(event, source, 'session-A'))
+        runner, key = self.runner, 'session-A'
+        adapter = self.adapter = object.__new__(PhotonAdapter)
+        BasePlatformAdapter.__init__(adapter, PlatformConfig(), self.source.platform)
+        adapter._running = True
+        adapter._last_inbound_by_chat = {}
+        self.live.return_value = runner, adapter
+        self.source._transport_adapter_ref = weakref.ref(adapter)
+        runner.session_authority = SimpleNamespace(sessions={})
+        runner._hm_estop_gate = lambda *args: None
+        runner._hm_pre_turn_intercepts = AsyncMock(return_value=(False, None))
+        runner._route_plaintext_approval_while_busy = AsyncMock(return_value=False)
+        runner._authorization_home_for_source = lambda source: None
+        runner._is_user_authorized_for_source = lambda source: True
+        runner._admit_bot_message_for_source = lambda source: True
+        runner._admit_bot_chain = lambda event: True
+        adapter._message_handler = runner._handle_message
+        adapter._active_sessions[key] = asyncio.Event()
+        adapter._session_tasks[key] = asyncio.current_task()
+        adapter._event_session_key = lambda event: key
+        adapter._busy_session_handler = AsyncMock(side_effect=AssertionError('legacy callback bypassed ingress'))
+        adapter.send = AsyncMock(side_effect=AssertionError('real send attempted'))
+        await adapter._dispatch_inbound({
+            'space': {'type': 'dm', 'id': 'chat-A'}, 'sender': {'id': 'sender'},
+            'messageId': 'msg-B', 'content': {'type': 'text', 'text': '  next  '},
+        })
+        adapter._busy_session_handler.assert_not_called()
+        adapter.send.assert_not_called()
+        runner._busy_interrupt_and_ack.assert_awaited_once()
         self.assertIn('error', await self.send('msg-B'))
         self.reply.assert_not_called()
         await self.drain()
@@ -81,6 +108,7 @@ class PhotonReplyTest(PhotonFixture):
         last = await self.send('msg-B', 'second')
         self.assertTrue(last['success'])
         self.assertIn('[SILENT]', str(last))
+        self.assertIn('new messages', last['next'])
         self.assertEqual(self.reply.await_args_list, [
             call(self.adapter, 'chat-A', 'sender', 'msg-A', 'answer'),
             call(self.adapter, 'chat-A', 'sender', 'msg-B', 'second'),
@@ -185,6 +213,25 @@ class PhotonReplyTest(PhotonFixture):
                 self.assertNotIn('[SILENT]', str(result))
         self.assertEqual(self.reply.await_count, 2)
 
+    async def test_uncertain_then_confirmed_does_not_prompt_a_repeat(self):
+        await self.drain(self.inbound())
+        self.reply.side_effect = [TimeoutError(), 'confirmed']
+        self.assertIn('uncertain', (await self.send('initial'))['next'])
+        last = await self.send('msg-B')
+        self.assertTrue(last['success'])
+        self.assertIn('uncertain', last['next'])
+        self.assertIn('unattempted', last['next'])
+        self.assertNotIn('[SILENT]', last['next'])
+
+    async def test_steer_after_a_completed_pair_gets_its_own_reply(self):
+        await self.drain(self.inbound())
+        await self.send('initial')
+        third = self.inbound('msg-C')
+        self.assertIn('new messages', (await self.send('msg-B'))['next'])
+        await self.drain(third)
+        self.assertIn('[SILENT]', (await self.send('msg-C'))['next'])
+        self.assertEqual(self.reply.await_count, 3)
+
     async def test_no_repeat_while_pending_or_after_success(self):
         await self.drain(self.inbound())
         started, release = asyncio.Event(), asyncio.Event()
@@ -235,9 +282,11 @@ class PhotonReplyTest(PhotonFixture):
         self.adapter._node_bin = '/node'
         self.adapter._record_sent_message = Mock()
         await self.drain(self.inbound())
-        with patch('plugins.platforms.photon.sidecar_paths._sidecar_dir') as sidecar, \
-                patch('subprocess.run') as run:
-            run.return_value.stdout = b'sent-id\n'
+        with (patch('plugins.platforms.photon.sidecar_paths._sidecar_dir') as sidecar,
+              patch('plugins.platforms.photon.adapter._record_sent_text_async') as record,
+              patch('subprocess.run') as run):
+            run.side_effect = [subprocess.TimeoutExpired('node', 20, output=b'{"sentMessageId":"sent-id"}'),
+                               subprocess.CalledProcessError(1, 'node', output=b'bad receipt')]
             self.assertTrue((await self.send('initial'))['success'])
             args, kwargs = run.call_args
             self.assertEqual(args[0], ['/node', str(Path(__file__).resolve().with_name('reply.mjs'))])
@@ -250,6 +299,6 @@ class PhotonReplyTest(PhotonFixture):
             self.assertEqual(kwargs['stderr'], subprocess.DEVNULL)
             self.assertTrue(kwargs['check'])
             self.assertGreater(kwargs['timeout'], 0)
-            run.return_value.stdout = b'bad\nreceipt\n'
+            record.assert_awaited_once_with('chat-A', 'sent-id', 'answer')
             self.assertIn('error', await self.send('msg-B'))
             self.adapter._record_sent_message.assert_called_once_with('sent-id')

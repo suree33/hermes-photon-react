@@ -31,7 +31,10 @@ export function createGrpcClient() {
         return { guid: 'sent-id', isSent: true, sendErrorCode: 0, ...fixture.sent };
       },
     },
-    close() { record('close'); },
+    close() {
+      record('close');
+      if (fixture.closeError) throw new Error('teardown failed');
+    },
   };
 }
 
@@ -75,11 +78,17 @@ if (process.argv[1] === sender) {
   for (const [messageId, text] of [['original-id', 'first answer'], ['steer-id', 'second answer ☃\n*literal*']]) {
     test(`native reply to ${messageId}`, () => {
       assert.deepEqual(run({ messageId, text }), {
-        status: 0, stdout: 'sent-id\n', stderr: '',
+        status: 0, stdout: JSON.stringify({ sentMessageId: 'sent-id' }), stderr: '',
         calls: [['get', messageId], ['send', chatId, text, { replyTo: messageId }], ['close']],
       });
     });
   }
+
+  test('a failed teardown cannot erase a confirmed receipt', () => {
+    const result = run({}, { closeError: true });
+    assert.deepEqual(JSON.parse(result.stdout), { sentMessageId: 'sent-id' });
+    assert.deepEqual(result.calls, attempted);
+  });
 
   const lookup = [['get', 'initial'], ['close']];
   const attempted = [['get', 'initial'], ['send', chatId, 'answer', { replyTo: 'initial' }], ['close']];
