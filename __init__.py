@@ -149,10 +149,15 @@ _REPLY_IDLE = 300
 
 
 class _ReplyWorker:
-    def __init__(self):
+    def __init__(self, adapter):
         self.loop = asyncio.get_running_loop()
         self.lock = asyncio.Lock()
         self.process = self.idle = self.config = None
+        self.shutdown = weakref.finalize(adapter, self.schedule_stop)
+
+    def schedule_stop(self):
+        if not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self.stop, context=Context())
 
     def stop(self, *, abort=False):
         if self.idle:
@@ -193,7 +198,7 @@ class _ReplyWorker:
         config = (adapter._node_bin, _sidecar_dir(), adapter._project_id, adapter._project_secret)
         node, sidecar, project, secret = config
         payload = {"id": token_hex(16), "chatId": chat_id, "senderId": sender_id, "messageId": message_id, "text": text}
-        async with asyncio.timeout(_REPLY_TIMEOUT), self.lock:
+        async with self.lock, asyncio.timeout(_REPLY_TIMEOUT):
             try:
                 if self.process is None or self.process.returncode is not None or self.config != config:
                     self.stop()
@@ -239,8 +244,7 @@ def register(ctx):
         with lock:
             unloaded = True
             for worker in list(workers.values()):
-                if not worker.loop.is_closed():
-                    worker.loop.call_soon_threadsafe(worker.stop)
+                worker.shutdown()
 
     ctx.on_unload(shutdown)
 
@@ -347,7 +351,7 @@ def register(ctx):
                 replies.attempted.add(attempt)
                 worker = workers.get(adapter)
                 if worker is None:
-                    worker = workers[adapter] = _ReplyWorker()
+                    worker = workers[adapter] = _ReplyWorker(adapter)
 
             def current():
                 from gateway.outbound.senders import _live_adapter

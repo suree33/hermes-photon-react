@@ -13,8 +13,11 @@ const request = { id: '1', messageId: 'initial', text: 'answer', projectId: 'off
 const fixture = JSON.parse(process.env.REPLY_FIXTURE ?? '{}');
 const record = (...args) => writeSync(3, JSON.stringify(args) + '\n');
 
+let grpcUrl;
+
 export function createGrpcClient() {
   record('init');
+  let lookups = 0;
   function subscribeEvents() {
     record('subscription');
     throw new Error('Subscriptions disabled');
@@ -26,11 +29,16 @@ export function createGrpcClient() {
       subscribeEvents,
       async get(guid) {
         record('get', guid);
+        lookups++;
+        if (lookups === 2 && fixture.missing) {
+          const { NotFoundError } = await import(grpcUrl);
+          throw new NotFoundError('missing', {});
+        }
         return {
           guid, chatGuids: [chatId], isFromMe: false,
           sender: { address: senderId, service: 'iMessage' },
           content: { text: 'question', attachments: [] },
-          ...fixture.target,
+          ...(lookups === 2 ? fixture.secondTarget : fixture.target),
         };
       },
       async sendText(chat, body, options) {
@@ -68,6 +76,7 @@ if (process.argv[1] === sender) {
     resolve(specifier, context, next) {
       const resolved = next(specifier, context);
       if (specifier !== '@photon-ai/advanced-imessage/grpc') return resolved;
+      grpcUrl = resolved.url;
       const source = `export * from ${JSON.stringify(resolved.url)};
         export { createGrpcClient } from ${JSON.stringify(import.meta.url)};`;
       return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
@@ -100,6 +109,26 @@ if (process.argv[1] === sender) {
       ],
     });
   });
+
+  test('a distinct follow-up reuses one client and checks the target again', () => {
+    assert.deepEqual(run({}, {}, [{ ...second, messageId: 'initial' }]), {
+      status: 0, stdout: receipt + '{"id":"2","sentMessageId":"sent-id"}\n', stderr: '',
+      calls: [...attempted.slice(0, -1), ['get', 'initial'], ['send', chatId, second.text, { replyTo: 'initial' }], ['close']],
+    });
+  });
+
+  for (const [change, scenario] of [
+    ['missing', { missing: true }],
+    ['different sender', { secondTarget: { sender: { address: 'other', service: 'iMessage' } } }],
+    ['different ID', { secondTarget: { guid: 'other' } }],
+  ]) {
+    test(`follow-up fails closed on a ${change} target despite a warm cache`, () => {
+      assert.deepEqual(run({}, scenario, [{ ...second, messageId: 'initial' }]), {
+        status: 1, stdout: receipt, stderr: 'Photon reply failed\n',
+        calls: [...attempted.slice(0, -1), ['get', 'initial'], ['close']],
+      });
+    });
+  }
 
   for (const field of ['projectId', 'projectSecret']) {
     test(`rejects a second ${field} and discards subsequent requests`, () => {

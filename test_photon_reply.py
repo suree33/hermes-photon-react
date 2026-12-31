@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import contextvars
+import gc
 import json
 import shutil
 import tempfile
@@ -480,9 +481,10 @@ class PhotonReplyTest(PhotonFixture):
         sidecar = Path(self.enterContext(tempfile.TemporaryDirectory()))
         sdk = sidecar / 'node_modules' / 'spectrum-ts'
         (sdk / 'providers').mkdir(parents=True)
-        (sdk / 'providers' / 'imessage.js').write_text('exports.imessage = Object.assign(app => app, {config: () => ({})});')
+        (sdk / 'providers' / 'imessage.js').write_text('exports.imessage = {config: () => ({__definition: {}})};')
         (sdk / 'index.js').write_text(r"""
             const log = event => require('node:fs').appendFileSync('events', event + '\n');
+            exports.definePlatform = () => Object.assign(app => app, {config: () => ({})});
             exports.text = body => body;
             exports.Spectrum = ({projectSecret}) => ({
               stop: () => log('close'),
@@ -551,6 +553,17 @@ class PhotonReplyTest(PhotonFixture):
         original._record_sent_message.assert_called_once_with('first:msg-A:a')
         self.adapter._record_sent_message.assert_called_once_with('first:msg-A:b')
 
+    async def test_worker_stops_when_the_adapter_is_collected(self):
+        self.adapter = Mock(platform=self.source.platform, is_connected=True)
+        self.live.return_value = self.runner, self.adapter
+        self.use_worker()
+        self.assertTrue((await self.send('initial', 'a'))['success'])
+        self.live.return_value = self.runner, None
+        self.adapter = None
+        gc.collect()
+        self.assertEqual(await asyncio.wait_for(self.children[0].wait(), 4), 0)
+        self.assertEqual(self.events.read_text().splitlines(), ['a', 'close'])
+
     async def test_failed_worker_never_replays_and_new_worker_expires(self):
         self.use_worker()
         self.plugin._REPLY_IDLE = 0.05
@@ -573,8 +586,10 @@ class PhotonReplyTest(PhotonFixture):
         async with asyncio.timeout(4):
             while self.events.read_text().splitlines().count('hang') < 2:
                 await asyncio.sleep(0.01)
-        queued = asyncio.create_task(self.send('initial', 'stale'))
-        await asyncio.sleep(0)
+        with patch.object(self.plugin, '_REPLY_TIMEOUT', 0.05):
+            queued = asyncio.create_task(self.send('initial', 'stale'))
+            await asyncio.sleep(0.1)
+            self.assertFalse(queued.done())
         self.grant.return_value = False
         pending.cancel()
         with self.assertRaises(asyncio.CancelledError):

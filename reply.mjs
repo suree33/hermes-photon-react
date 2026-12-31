@@ -5,7 +5,26 @@ import { createInterface } from 'node:readline';
 
 const require = createRequire(resolve(process.cwd(), 'package.json'));
 let app;
+let provider;
 let stopping = false;
+
+function outboundProvider() {
+  const { definePlatform } = require('spectrum-ts');
+  const { imessage } = require('spectrum-ts/providers/imessage');
+  const definition = imessage.config().__definition;
+  return definePlatform(definition.name, {
+    ...definition,
+    actions: {
+      ...definition.actions,
+      getMessage(context, space, id) {
+        // Spectrum 12 keys its message cache by client and returns cached targets on NotFound.
+        // Give each lookup its own cache key without replacing the authenticated gRPC connection.
+        const client = context.client.map(line => ({ ...line, client: Object.create(line.client) }));
+        return definition.actions.getMessage({ ...context, client }, space, id);
+      },
+    },
+  });
+}
 
 async function reply(request) {
   const { id, projectId, projectSecret, chatId, senderId, messageId, text: body } = request;
@@ -15,13 +34,13 @@ async function reply(request) {
   if (!fields.every(value => typeof value === 'string' && value.trim())) throw new Error();
 
   const { Spectrum, text } = require('spectrum-ts');
-  const { imessage } = require('spectrum-ts/providers/imessage');
   if (!app) {
+    provider = outboundProvider();
     app = await Spectrum({
-      projectId, projectSecret, providers: [imessage.config()], options: { logLevel: 'silent' },
+      projectId, projectSecret, providers: [provider.config()], options: { logLevel: 'silent' },
     });
   }
-  const space = await imessage(app).space.get(chatId);
+  const space = await provider(app).space.get(chatId);
   if (stopping || space.id !== chatId || space.type !== 'dm') throw new Error();
 
   // Spectrum binds fetched messages to the requested space. Hermes must
