@@ -326,7 +326,7 @@ def register(ctx):
         "photon-messaging.dm", lambda info: DM_GUIDANCE if info.get("platform") == "photon" else ""
     )
 
-    targets = _ReplyTargets(ctx._manager)
+    targets = _ReplyTargets(getattr(ctx, "_manager", ctx))
     workers = weakref.WeakKeyDictionary()
     unloaded = False
 

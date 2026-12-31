@@ -64,6 +64,11 @@ class PhotonFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class PhotonReactTest(PhotonFixture):
+    def test_registration_without_a_live_manager(self):
+        ctx = Mock(spec=['register_system_prompt_section', 'on_unload', 'register_hook', 'register_tool'])
+        self.plugin.register(ctx)
+        self.assertEqual({c.kwargs['name'] for c in ctx.register_tool.call_args_list}, {'photon_reply', 'photon_react'})
+
     async def test_worker_reacts_on_gateway_loop_with_exact_ids(self):
         async def send(**kwargs):
             self.assertIs(asyncio.get_running_loop(), self.loop)
