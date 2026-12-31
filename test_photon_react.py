@@ -23,6 +23,7 @@ class PhotonFixture(unittest.IsolatedAsyncioTestCase):
         spec.loader.exec_module(plugin)
         ctx = Mock(plugin_id='photon-messaging')
         plugin.register(ctx)
+        self.unload = ctx.on_unload.call_args.args[0]
         self.plugin = plugin
         self.hooks = dict(call.args for call in ctx.register_hook.call_args_list)
         self.tools = {call.kwargs['name']: call.kwargs for call in ctx.register_tool.call_args_list}
