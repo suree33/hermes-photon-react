@@ -145,14 +145,15 @@ class PhotonReplyTest(PhotonFixture):
         self.assertEqual((await self.send('initial'))['error'], 'no_matching_photon_target')
         self.reply.assert_not_called()
 
-    async def test_steer_requires_a_drain_before_either_reply(self):
+    async def dispatch_busy_dm(self):
         runner, key = self.runner, 'session-A'
         adapter = self.adapter = object.__new__(PhotonAdapter)
         BasePlatformAdapter.__init__(adapter, PlatformConfig(), self.source.platform)
         adapter._running = True
         adapter._last_inbound_by_chat = {}
         self.live.return_value = runner, adapter
-        self.source._transport_adapter_ref = weakref.ref(adapter)
+        if not self.event.internal:
+            self.source._transport_adapter_ref = weakref.ref(adapter)
         runner.session_authority = SimpleNamespace(sessions={})
         runner._hm_estop_gate = lambda *args: None
         runner._hm_pre_turn_intercepts = AsyncMock(return_value=(False, None))
@@ -174,6 +175,53 @@ class PhotonReplyTest(PhotonFixture):
         adapter._busy_session_handler.assert_not_called()
         adapter.send.assert_not_called()
         runner._busy_interrupt_and_ack.assert_awaited_once()
+
+    async def test_notification_allows_only_the_drained_dm(self):
+        self.event.internal = True
+        self.event.message_id = self.source.message_id = None
+        self.source._transport_adapter_ref = None
+        self.bind(user_id='sender', message_id='')
+        self.runner._room_allow_silence = lambda source: False
+        await self.dispatch_busy_dm()
+        self.adapter.add_reaction = self.react
+        self.adapter.remove_reaction = self.unreact
+        await self.assert_tapback_refused('msg-B')
+        self.assertIn('error', await self.send('msg-B'))
+        await self.drain()
+        for target in ('initial', 'msg-A'):
+            await self.assert_tapback_refused(target)
+            self.assertIn('error', await self.send(target))
+        for args in ({'emoji': '👍'}, {'remove': True}):
+            self.assertIn('error', json.loads(await self.tool['handler'](args)))
+        self.react.assert_not_called()
+        self.unreact.assert_not_called()
+        self.reply.assert_not_called()
+        for args in ({'emoji': '👍'}, {'remove': True}):
+            self.assertEqual(json.loads(await self.tool['handler']({'target': 'msg-B', **args})), {'success': True})
+        self.react.assert_awaited_once_with(chat_id='chat-A', message_id='msg-B', emoji='👍')
+        self.unreact.assert_awaited_once_with(chat_id='chat-A', message_id='msg-B')
+        self.assertIn('[SILENT]', (await self.send('msg-B'))['next'])
+        self.assertEqual((await self.send('msg-B'))['error'], 'reply_already_attempted')
+        self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-B', 'answer')
+
+    async def test_notification_keeps_the_ingress_adapter_and_actor(self):
+        self.event.internal = True
+        self.source._transport_adapter_ref = None
+        await self.dispatch_busy_dm()
+        await self.drain()
+        self.bind(user_id='other')
+        self.assertIn('error', await self.send('msg-B'))
+        self.bind(user_id='sender')
+        self.live.return_value = self.runner, SimpleNamespace(platform=self.source.platform, is_connected=True)
+        self.assertIn('error', await self.send('msg-B'))
+        self.live.return_value = self.runner, self.adapter
+        self.assertIn('error', await self.send('msg-A'))
+        self.assertIn('error', await self.send('initial'))
+        self.assertTrue((await self.send('msg-B'))['success'])
+        self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-B', 'answer')
+
+    async def test_steer_requires_a_drain_before_either_reply(self):
+        await self.dispatch_busy_dm()
         self.assertIn('error', await self.send('initial'))
         self.assertIn('error', await self.send('msg-B'))
         self.reply.assert_not_called()
