@@ -225,6 +225,47 @@ class PhotonReactTest(PhotonFixture):
         del self.adapter.remove_reaction
         await self.assert_refused({'remove': True})
 
+    def test_dm_guidance_only_renders_on_photon(self):
+        from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+        manager = PluginManager()
+        manifest = PluginManifest(name='photon-messaging', key='photon-messaging', source='user')
+        ctx = PluginContext(manifest, manager)
+        with patch.object(ctx, 'register_tool'):
+            self.plugin.register(ctx)
+
+        sections = manager.render_system_prompt_sections({'platform': 'photon'})
+        self.assertEqual([section.id for section in sections], ['photon-messaging.dm'])
+        prompt = sections[0].content
+        self.assertIn('Photon DMs', prompt)
+        self.assertIn('Fulfill pending requests', prompt)
+        self.assertIn('photon_react alone when acknowledgment suffices', prompt)
+        self.assertIn('photon_reply when asked for a native reply', prompt)
+        self.assertIn('distinct topics on their respective messages', prompt)
+        self.assertIn('normal text for one topic, even across messages', prompt)
+        self.assertNotIn('[SILENT]', prompt)
+        self.assertNotIn('message_id', prompt)
+        self.assertEqual(manager.render_system_prompt_sections({'platform': 'discord'}), [])
+        self.assertEqual(manager.render_system_prompt_sections({}), [])
+
+    def test_tool_descriptions_keep_operational_safeguards(self):
+        for tool in self.tools.values():
+            self.assertEqual(tool['description'], tool['schema']['description'])
+            self.assertNotIn('topic', tool['description'].lower())
+
+        react = self.tool['description']
+        self.assertIn('uncertain delivery, reply in text', react)
+        self.assertIn('nothing left to address, return only [SILENT]', react)
+        target = self.tool['schema']['parameters']['properties']['target']['description']
+        self.assertIn('exact message_id', target)
+
+        reply = self.tools['photon_reply']['description']
+        self.assertIn("target='initial'", reply)
+        self.assertIn('exact message_id', reply)
+        self.assertIn('Never retry or repeat', reply)
+        self.assertIn('delivery is uncertain', reply)
+        self.assertIn("result's next", reply)
+
     def test_registration(self):
         self.assertEqual(self.tool['name'], 'photon_react')
         self.assertEqual(self.tool['toolset'], 'photon_react')
