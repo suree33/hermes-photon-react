@@ -2,11 +2,12 @@ import asyncio
 import contextlib
 import contextvars
 import json
-import subprocess
+import shutil
+import tempfile
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, call, patch
+from unittest.mock import ANY, AsyncMock, Mock, call, patch
 
 from agent.delegation_context import delegated_child_context
 from agent.interrupt_control import InterruptControlMixin, notify_steer_drained
@@ -27,8 +28,10 @@ class PhotonReplyTest(PhotonFixture):
         await super().asyncSetUp()
         self.assertIn('photon_reply', self.tools)
         self.invoke = self.tools['photon_reply']['handler']
-        self.transport = self.plugin._reply
-        self.reply = self.enterContext(patch.object(self.plugin, '_reply', return_value='sent'))
+        self.adapter = Mock(**vars(self.adapter))
+        self.transport = patch.object(self.plugin._ReplyWorker, 'reply', return_value='sent')
+        self.reply = self.transport.start()
+        self.addCleanup(self.transport.stop)
         self.source.user_id = 'sender'
         self.source._transport_adapter_ref = lambda: self.adapter
         self.bind(user_id='sender')
@@ -111,7 +114,7 @@ class PhotonReplyTest(PhotonFixture):
         self.assertTrue(result.get('success'), result)
         self.assertIn('[SILENT]', result['next'])
         self.assertEqual((await self.send('initial'))['error'], 'reply_already_attempted')
-        self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-A', 'answer')
+        self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-A', 'answer', ANY)
 
     async def test_distinct_replies_to_one_message_leave_the_other_unanswered(self):
         await self.drain(self.inbound())
@@ -122,9 +125,9 @@ class PhotonReplyTest(PhotonFixture):
         self.assertEqual((await self.send('msg-B'))['error'], 'reply_already_attempted')
         self.assertIn('[SILENT]', (await self.send('initial'))['next'])
         self.assertEqual(self.reply.await_args_list, [
-            call(self.adapter, 'chat-A', 'sender', 'msg-B', 'answer'),
-            call(self.adapter, 'chat-A', 'sender', 'msg-B', 'follow-up'),
-            call(self.adapter, 'chat-A', 'sender', 'msg-A', 'answer'),
+            call(self.adapter, 'chat-A', 'sender', 'msg-B', 'answer', ANY),
+            call(self.adapter, 'chat-A', 'sender', 'msg-B', 'follow-up', ANY),
+            call(self.adapter, 'chat-A', 'sender', 'msg-A', 'answer', ANY),
         ])
 
     async def test_single_dm_requires_the_live_actor_adapter_and_turn(self):
@@ -202,7 +205,7 @@ class PhotonReplyTest(PhotonFixture):
         self.unreact.assert_awaited_once_with(chat_id='chat-A', message_id='msg-B')
         self.assertIn('[SILENT]', (await self.send('msg-B'))['next'])
         self.assertEqual((await self.send('msg-B'))['error'], 'reply_already_attempted')
-        self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-B', 'answer')
+        self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-B', 'answer', ANY)
 
     async def test_notification_keeps_the_ingress_adapter_and_actor(self):
         self.event.internal = True
@@ -218,7 +221,7 @@ class PhotonReplyTest(PhotonFixture):
         self.assertIn('error', await self.send('msg-A'))
         self.assertIn('error', await self.send('initial'))
         self.assertTrue((await self.send('msg-B'))['success'])
-        self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-B', 'answer')
+        self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-B', 'answer', ANY)
 
     async def test_steer_requires_a_drain_before_either_reply(self):
         await self.dispatch_busy_dm()
@@ -235,8 +238,8 @@ class PhotonReplyTest(PhotonFixture):
         self.assertIn('[SILENT]', str(last))
         self.assertIn('new messages', last['next'])
         self.assertEqual(self.reply.await_args_list, [
-            call(self.adapter, 'chat-A', 'sender', 'msg-A', 'answer'),
-            call(self.adapter, 'chat-A', 'sender', 'msg-B', 'second'),
+            call(self.adapter, 'chat-A', 'sender', 'msg-A', 'answer', ANY),
+            call(self.adapter, 'chat-A', 'sender', 'msg-B', 'second', ANY),
         ])
 
     async def test_session_or_turn_reuse_cannot_promote_a_candidate(self):
@@ -313,7 +316,7 @@ class PhotonReplyTest(PhotonFixture):
             self.assertIn('error', await self.send('msg-B'))
             await self.drain(self.inbound('msg-C', profile='work'))
             self.assertTrue((await self.send('initial'))['success'])
-        self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-Q', 'answer')
+        self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-Q', 'answer', ANY)
         self.assertIn('error', await self.send('msg-C'))
         self.turn.clear()
         await self.assert_tapback_refused('msg-B')
@@ -407,7 +410,7 @@ class PhotonReplyTest(PhotonFixture):
         part = self.inbound(text='/steer next')
         await self.drain(part.removesuffix('/steer next') + 'next')
         self.assertTrue((await self.send('msg-B'))['success'])
-        self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-B', 'answer')
+        self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-B', 'answer', ANY)
 
     async def test_mixed_sender_blocks_both_actions(self):
         await self.drain(self.inbound())
@@ -434,28 +437,148 @@ class PhotonReplyTest(PhotonFixture):
         self.reply.assert_not_called()
 
     async def test_transport_uses_live_credentials_only_on_stdin_and_validates_receipt(self):
-        self.reply.side_effect = self.transport
+        self.transport.stop()
         self.adapter._project_id, self.adapter._project_secret = 'project', 'test-secret'
         self.adapter._node_bin = '/node'
         self.adapter._record_sent_message = Mock()
         await self.drain(self.inbound())
+        process = Mock(returncode=None, stdin=Mock(drain=AsyncMock()))
+
+        async def receive():
+            payload = json.loads(process.stdin.write.call_args.args[0])
+            return json.dumps({'id': payload['id'], 'sentMessageId': 'sent-id'}).encode() + b'\n'
+
+        process.stdout.readline = AsyncMock(side_effect=receive)
         with (patch('plugins.platforms.photon.sidecar_paths._sidecar_dir') as sidecar,
               patch('plugins.platforms.photon.adapter._record_sent_text_async') as record,
-              patch('subprocess.run') as run):
-            run.side_effect = [subprocess.TimeoutExpired('node', 20, output=b'{"sentMessageId":"sent-id"}'),
-                               subprocess.CalledProcessError(1, 'node', output=b'bad receipt')]
+              patch('asyncio.create_subprocess_exec', return_value=process) as spawn):
             self.assertTrue((await self.send('initial'))['success'])
-            args, kwargs = run.call_args
-            self.assertEqual(args[0], ['/node', str(Path(__file__).resolve().with_name('reply.mjs'))])
-            self.assertEqual(json.loads(kwargs['input']), {
+            spawn.assert_awaited_once_with(
+                '/node', str(Path(__file__).resolve().with_name('reply.mjs')), cwd=sidecar.return_value, env={},
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            payload = json.loads(process.stdin.write.call_args.args[0])
+            self.assertTrue(payload.pop('id'))
+            self.assertEqual(payload, {
                 'projectId': 'project', 'projectSecret': 'test-secret', 'chatId': 'chat-A',
                 'senderId': 'sender', 'messageId': 'msg-A', 'text': 'answer',
             })
-            self.assertEqual(kwargs['env'], {})
-            self.assertEqual(kwargs['cwd'], sidecar.return_value)
-            self.assertEqual(kwargs['stderr'], subprocess.DEVNULL)
-            self.assertTrue(kwargs['check'])
-            self.assertGreater(kwargs['timeout'], 0)
             record.assert_awaited_once_with('chat-A', 'sent-id', 'answer')
+            process.stdout.readline.side_effect = [b'{"id":"stale","sentMessageId":"wrong"}\n']
             self.assertIn('error', await self.send('msg-B'))
+            self.assertNotIn('projectSecret', json.loads(process.stdin.write.call_args.args[0]))
+            process.kill.assert_called_once()
             self.adapter._record_sent_message.assert_called_once_with('sent-id')
+
+    def use_worker(self):
+        self.transport.stop()
+        self.adapter._project_id, self.adapter._project_secret = 'offline', 'first'
+        self.adapter._node_bin = shutil.which('node')
+        if not self.adapter._node_bin:
+            self.skipTest('Node.js required for worker tests')
+        self.adapter._record_sent_message = Mock()
+        sidecar = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        sdk = sidecar / 'node_modules' / 'spectrum-ts'
+        (sdk / 'providers').mkdir(parents=True)
+        (sdk / 'providers' / 'imessage.js').write_text('exports.imessage = Object.assign(app => app, {config: () => ({})});')
+        (sdk / 'index.js').write_text(r"""
+            const log = event => require('node:fs').appendFileSync('events', event + '\n');
+            exports.text = body => body;
+            exports.Spectrum = ({projectSecret}) => ({
+              stop: () => log('close'),
+              space: { get: id => ({
+                id, type: 'dm',
+                getMessage: mid => ({
+                  id: mid, direction: 'inbound', space: {id, type: 'dm'},
+                  sender: {id: 'sender', service: 'iMessage'},
+                  reply(body) {
+                    log(body);
+                    if (body === 'crash') process.exit(1);
+                    if (body === 'hang') return new Promise(() => {});
+                    return {id: [projectSecret, mid, body].join(':'), direction: 'outbound', isSent: true, sendErrorCode: 0};
+                  },
+                }),
+              }) },
+            });
+        """)
+        self.events = sidecar / 'events'
+        self.enterContext(patch('plugins.platforms.photon.sidecar_paths._sidecar_dir', return_value=sidecar))
+        self.record = self.enterContext(patch('plugins.platforms.photon.adapter._record_sent_text_async'))
+        self.children = []
+        spawn = asyncio.create_subprocess_exec
+
+        async def start(*args, **kwargs):
+            child = await spawn(*args, **kwargs)
+            self.children.append(child)
+            return child
+
+        async def cleanup():
+            self.unload()
+            for child in self.children:
+                await asyncio.wait_for(child.wait(), 4)
+
+        self.enterContext(patch('asyncio.create_subprocess_exec', start))
+        self.addAsyncCleanup(cleanup)
+
+    async def test_worker_serializes_receipts_rotates_credentials_and_stops_on_unload(self):
+        self.use_worker()
+        await self.drain(self.inbound())
+        answers = await asyncio.gather(self.send('initial', 'a'), self.send('msg-B', 'b'))
+        self.assertTrue(all(answer.get('success') for answer in answers), answers)
+        self.assertEqual(len(self.children), 1)
+        self.assertEqual(self.record.await_args_list, [call('chat-A', 'first:msg-A:a', 'a'), call('chat-A', 'first:msg-B:b', 'b')])
+        self.adapter._project_secret = 'second'
+        self.assertTrue((await self.send('initial', 'c'))['success'])
+        self.record.assert_awaited_with('chat-A', 'second:msg-A:c', 'c')
+        self.assertEqual(len(self.children), 2)
+        self.assertEqual(await asyncio.wait_for(self.children[0].wait(), 4), 0)
+        await asyncio.to_thread(self.unload)
+        self.assertEqual(await asyncio.wait_for(self.children[1].wait(), 4), 0)
+        self.assertIn('error', await self.send('initial', 'd'))
+        self.assertEqual(self.events.read_text().splitlines().count('close'), 2)
+
+    async def test_another_adapter_with_the_same_credentials_gets_a_separate_worker(self):
+        self.use_worker()
+        self.assertTrue((await self.send('initial', 'a'))['success'])
+        original = self.adapter
+        self.adapter = Mock(platform=original.platform, is_connected=True, _node_bin=original._node_bin,
+                            _project_id=original._project_id, _project_secret=original._project_secret)
+        self.live.return_value = self.runner, self.adapter
+        opener = MessageEvent(text='new', source=self.source, message_id='msg-A')
+        with session_context.scoped_turn_actor(opener, self.turn):
+            self.assertTrue((await self.send('initial', 'b'))['success'])
+        self.assertEqual(len(self.children), 2)
+        original._record_sent_message.assert_called_once_with('first:msg-A:a')
+        self.adapter._record_sent_message.assert_called_once_with('first:msg-A:b')
+
+    async def test_failed_worker_never_replays_and_new_worker_expires(self):
+        self.use_worker()
+        self.plugin._REPLY_IDLE = 0.05
+        self.assertEqual((await self.send('initial', 'crash'))['error'], 'reply_unconfirmed')
+        self.assertEqual((await self.send('initial', 'crash'))['error'], 'reply_already_attempted')
+        self.assertTrue((await self.send('initial', 'new'))['success'])
+        self.assertEqual(len(self.children), 2)
+        self.assertEqual(await asyncio.wait_for(self.children[1].wait(), 4), 0)
+        self.assertEqual(self.events.read_text().splitlines(), ['crash', 'new', 'close'])
+
+    async def test_worker_timeout_or_cancellation_discards_the_pipe(self):
+        self.use_worker()
+        self.assertTrue((await self.send('initial', 'warm'))['success'])
+        with patch.object(self.plugin, '_REPLY_TIMEOUT', 0.2):
+            self.assertEqual((await self.send('initial', 'hang'))['error'], 'reply_unconfirmed')
+        await asyncio.wait_for(self.children[0].wait(), 4)
+        self.assertEqual((await self.send('initial', 'hang'))['error'], 'reply_already_attempted')
+        await self.drain(self.inbound())
+        pending = asyncio.create_task(self.send('msg-B', 'hang'))
+        async with asyncio.timeout(4):
+            while self.events.read_text().splitlines().count('hang') < 2:
+                await asyncio.sleep(0.01)
+        queued = asyncio.create_task(self.send('initial', 'stale'))
+        await asyncio.sleep(0)
+        self.grant.return_value = False
+        pending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await pending
+        self.assertIn('error', await queued)
+        await asyncio.wait_for(self.children[1].wait(), 4)
+        self.assertEqual(self.events.read_text().splitlines(), ['warm', 'hang', 'hang'])

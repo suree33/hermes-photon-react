@@ -1,10 +1,12 @@
 import asyncio
 import json
 import re
-import subprocess
 import weakref
+from contextlib import suppress
+from contextvars import Context
 from hashlib import sha256
 from pathlib import Path
+from secrets import token_hex
 from threading import Lock
 from unicodedata import category
 
@@ -142,33 +144,80 @@ class _Replies:
                 and (None if event.internal else event.message_id) == self.targets.get("initial"))
 
 
-async def _reply(adapter, chat_id, sender_id, message_id, text) -> str:
-    from plugins.platforms.photon.adapter import _record_sent_text_async
-    from plugins.platforms.photon.sidecar_paths import _sidecar_dir
+_REPLY_TIMEOUT = 20
+_REPLY_IDLE = 300
 
-    sidecar = _sidecar_dir()
-    if not (sidecar / "node_modules" / "spectrum-ts").is_dir():
-        raise RuntimeError("Photon SDK not installed")
-    payload = {
-        "projectId": adapter._project_id, "projectSecret": adapter._project_secret,
-        "chatId": chat_id, "senderId": sender_id, "messageId": message_id, "text": text,
-    }
-    try:
-        result = await asyncio.to_thread(
-            subprocess.run, [adapter._node_bin, str(Path(__file__).resolve().with_name("reply.mjs"))],
-            cwd=sidecar, env={}, input=json.dumps(payload).encode(), timeout=20, check=True,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        )
-        output = result.stdout
-    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
-        # The SDK may fail to stop after confirming a send.
-        output = exc.stdout
-    receipt = json.loads(output or b"{}")["sentMessageId"]
-    if not isinstance(receipt, str) or not receipt.strip():
-        raise ValueError("Missing Photon receipt")
-    adapter._record_sent_message(receipt)
-    await _record_sent_text_async(chat_id, receipt, text)
-    return receipt
+
+class _ReplyWorker:
+    def __init__(self):
+        self.loop = asyncio.get_running_loop()
+        self.lock = asyncio.Lock()
+        self.process = self.idle = self.config = None
+
+    def stop(self, *, abort=False):
+        if self.idle:
+            self.idle.cancel()
+            self.idle = None
+        process, self.process = self.process, None
+        self.config = None
+        if process is None:
+            return
+        process.stdin.close()
+        if abort:
+            self.kill(process)
+        else:
+            self.loop.call_later(3, self.kill, process, context=Context())
+
+    @staticmethod
+    def kill(process):
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+
+    async def exchange(self, payload):
+        process = self.process
+        process.stdin.write(json.dumps(payload).encode() + b"\n")
+        await process.stdin.drain()
+        line = await process.stdout.readline()
+        result = json.loads(line)
+        receipt = result["sentMessageId"]
+        if (not line.endswith(b"\n") or result["id"] != payload["id"] or not isinstance(receipt, str)
+                or not receipt.strip() or "\n" in receipt or "\r" in receipt):
+            raise ValueError("Invalid Photon receipt")
+        return receipt
+
+    async def reply(self, adapter, chat_id, sender_id, message_id, text, current) -> str:
+        from plugins.platforms.photon.adapter import _record_sent_text_async
+        from plugins.platforms.photon.sidecar_paths import _sidecar_dir
+
+        config = (adapter._node_bin, _sidecar_dir(), adapter._project_id, adapter._project_secret)
+        node, sidecar, project, secret = config
+        payload = {"id": token_hex(16), "chatId": chat_id, "senderId": sender_id, "messageId": message_id, "text": text}
+        async with asyncio.timeout(_REPLY_TIMEOUT), self.lock:
+            try:
+                if self.process is None or self.process.returncode is not None or self.config != config:
+                    self.stop()
+                    if not (sidecar / "node_modules" / "spectrum-ts").is_dir():
+                        raise RuntimeError("Photon SDK not installed")
+                    spawn = asyncio.create_subprocess_exec(
+                        node, str(Path(__file__).resolve().with_name("reply.mjs")), cwd=sidecar, env={},
+                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    self.process = await self.loop.create_task(spawn, context=Context())
+                    self.config = config
+                    payload.update(projectId=project, projectSecret=secret)
+                elif self.idle:
+                    self.idle.cancel()
+                if not current() or (adapter._project_id, adapter._project_secret) != (project, secret):
+                    raise RuntimeError("Photon target expired")
+                receipt = await self.exchange(payload)
+            except BaseException:
+                self.stop(abort=True)
+                raise
+            self.idle = self.loop.call_later(_REPLY_IDLE, self.stop, context=Context())
+        adapter._record_sent_message(receipt)
+        await _record_sent_text_async(chat_id, receipt, text)
+        return receipt
 
 
 def register(ctx):
@@ -181,6 +230,19 @@ def register(ctx):
     turns = {}
     unmatched_drains = weakref.WeakValueDictionary()
     lock = Lock()  # Gateway ingress and the agent's drain hook run on different threads.
+
+    workers = weakref.WeakKeyDictionary()
+    unloaded = False
+
+    def shutdown():
+        nonlocal unloaded
+        with lock:
+            unloaded = True
+            for worker in list(workers.values()):
+                if not worker.loop.is_closed():
+                    worker.loop.call_soon_threadsafe(worker.stop)
+
+    ctx.on_unload(shutdown)
 
     def replies_for(opener, turn, key, identity):
         replies = turns.get(id(opener))
@@ -264,20 +326,44 @@ def register(ctx):
 
     async def photon_reply(args):
         async def send(runner, adapter, event, turn):
-            with lock:
+            def reply_target():
                 match = verified_target(adapter, event, turn, target)
+                if match and target == "initial" and len(match[0].targets) == 1 and match[0].pending:
+                    return None
+                return match
+
+            with lock:
+                if unloaded:
+                    return {"error": "photon_unavailable"}
+                match = reply_target()
                 if match is None:
                     return {"error": "no_matching_photon_target"}
                 replies, mid = match
-                if target == "initial" and len(replies.targets) == 1 and replies.pending:
-                    return {"error": "no_matching_photon_target"}
                 if not event.internal and runner._room_allow_silence(event.source) is not True:
                     return {"error": "allow_silence_required"}
                 attempt = (mid, sha256(text.encode()).digest())
                 if attempt in replies.attempted:
                     return {"error": "reply_already_attempted"}
                 replies.attempted.add(attempt)
-            sent = await _reply(adapter, event.source.chat_id, event.sender_id(), mid, text)
+                worker = workers.get(adapter)
+                if worker is None:
+                    worker = workers[adapter] = _ReplyWorker()
+
+            def current():
+                from gateway.outbound.senders import _live_adapter
+                from hermes_cli.plugin_capabilities import plugin_capability_granted
+
+                if not plugin_capability_granted(ctx.plugin_id, "gateway.platform_actions"):
+                    return False
+                owner, live = _live_adapter(adapter.platform, event.source.chat_id)
+                state = runner._peek_session_state(replies.key)
+                if owner is not runner or live is not adapter or not adapter.is_connected or not state or state.turn is not turn:
+                    return False
+                with lock:
+                    return (not unloaded and reply_target() == match
+                            and (event.internal or runner._room_allow_silence(event.source) is True))
+
+            sent = await worker.reply(adapter, event.source.chat_id, event.sender_id(), mid, text, current)
             if not isinstance(sent, str) or not sent.strip():
                 return {"error": "reply_unconfirmed"}
             with lock:

@@ -9,13 +9,21 @@ import { fileURLToPath } from 'node:url';
 const sender = fileURLToPath(new URL('./reply.mjs', import.meta.url));
 const senderId = '+12025550100';
 const chatId = `any;-;${senderId}`;
-const request = { projectId: 'offline', projectSecret: 'dummy-secret', chatId, senderId };
+const request = { id: '1', messageId: 'initial', text: 'answer', projectId: 'offline', projectSecret: 'dummy-secret', chatId, senderId };
 const fixture = JSON.parse(process.env.REPLY_FIXTURE ?? '{}');
 const record = (...args) => writeSync(3, JSON.stringify(args) + '\n');
 
 export function createGrpcClient() {
+  record('init');
+  function subscribeEvents() {
+    record('subscription');
+    throw new Error('Subscriptions disabled');
+  }
   return {
+    polls: { subscribeEvents },
+    groups: { subscribeEvents },
     messages: {
+      subscribeEvents,
       async get(guid) {
         record('get', guid);
         return {
@@ -27,8 +35,11 @@ export function createGrpcClient() {
       },
       async sendText(chat, body, options) {
         record('send', chat, body, options);
+        if (fixture.signal) process.kill(process.pid, fixture.signal);
+        if (fixture.pending) return new Promise(() => {});
         if (fixture.error) throw new Error(request.projectSecret);
-        return { guid: 'sent-id', isSent: true, sendErrorCode: 0, ...fixture.sent };
+        const guid = options.replyTo === 'steer-id' ? 'steer-sent' : 'sent-id';
+        return { guid, isSent: true, sendErrorCode: 0, ...fixture.sent };
       },
     },
     close() {
@@ -63,11 +74,11 @@ if (process.argv[1] === sender) {
     },
   });
 } else {
-  function run(input, scenario = {}) {
+  function run(input, scenario = {}, more = []) {
     const child = spawnSync(process.execPath, ['--import', import.meta.url, sender], {
-      input: JSON.stringify({ ...request, messageId: 'initial', text: 'answer', ...input }),
+      input: [{ ...request, ...input }, ...more].map(row => JSON.stringify(row) + '\n').join(''),
       env: { REPLY_FIXTURE: JSON.stringify(scenario) },
-      stdio: ['pipe', 'pipe', 'pipe', 'pipe'], encoding: 'utf8', timeout: 10000,
+      stdio: ['pipe', 'pipe', 'pipe', 'pipe'], encoding: 'utf8', timeout: 10000, killSignal: 'SIGKILL',
     });
     assert.ifError(child.error);
     assert.equal(child.signal, null);
@@ -75,26 +86,43 @@ if (process.argv[1] === sender) {
     return { status: child.status, stdout: child.stdout, stderr: child.stderr, calls };
   }
 
-  for (const [messageId, text] of [['original-id', 'first answer'], ['steer-id', 'second answer ☃\n*literal*']]) {
-    test(`native reply to ${messageId}`, () => {
-      assert.deepEqual(run({ messageId, text }), {
-        status: 0, stdout: JSON.stringify({ sentMessageId: 'sent-id' }), stderr: '',
-        calls: [['get', messageId], ['send', chatId, text, { replyTo: messageId }], ['close']],
+  const lookup = [['init'], ['get', 'initial'], ['close']];
+  const attempted = [['init'], ['get', 'initial'], ['send', chatId, 'answer', { replyTo: 'initial' }], ['close']];
+  const receipt = '{"id":"1","sentMessageId":"sent-id"}\n';
+  const second = { id: '2', chatId, senderId, messageId: 'steer-id', text: 'second answer ☃\n*literal*' };
+
+  test('native replies to original and steer messages share one client without subscriptions', () => {
+    assert.deepEqual(run({ messageId: 'original-id', text: 'first answer' }, {}, [second]), {
+      status: 0, stdout: receipt + '{"id":"2","sentMessageId":"steer-sent"}\n', stderr: '',
+      calls: [
+        ['init'], ['get', 'original-id'], ['send', chatId, 'first answer', { replyTo: 'original-id' }],
+        ['get', 'steer-id'], ['send', chatId, second.text, { replyTo: 'steer-id' }], ['close'],
+      ],
+    });
+  });
+
+  for (const field of ['projectId', 'projectSecret']) {
+    test(`rejects a second ${field} and discards subsequent requests`, () => {
+      assert.deepEqual(run({}, {}, [{ ...second, [field]: request[field] }, second]), {
+        status: 1, stdout: receipt, stderr: 'Photon reply failed\n', calls: attempted,
       });
     });
   }
 
   test('a failed teardown cannot erase a confirmed receipt', () => {
     const result = run({}, { closeError: true });
-    assert.deepEqual(JSON.parse(result.stdout), { sentMessageId: 'sent-id' });
+    assert.equal(result.stdout, receipt);
     assert.deepEqual(result.calls, attempted);
   });
 
-  const lookup = [['get', 'initial'], ['close']];
-  const attempted = [['get', 'initial'], ['send', chatId, 'answer', { replyTo: 'initial' }], ['close']];
   for (const [name, scenario, calls, input] of [
-    ['group', {}, [['close']], { chatId: 'any;+;group' }],
-    ['ambiguous lines', { multiple: true }, [['close'], ['close']]],
+    ['missing credentials', {}, [], { projectSecret: undefined }],
+    ['invalid request ID', {}, [], { id: 1 }],
+    ['EOF during send', { pending: true }, attempted],
+    ['SIGTERM during send', { pending: true, signal: 'SIGTERM' }, attempted],
+    ['SIGINT during send', { pending: true, signal: 'SIGINT' }, attempted],
+    ['group', {}, [['init'], ['close']], { chatId: 'any;+;group' }],
+    ['ambiguous lines', { multiple: true }, [['init'], ['init'], ['close'], ['close']]],
     ['different target', { target: { guid: 'other' } }, lookup],
     ['outbound', { target: { isFromMe: true } }, lookup],
     ['different sender', { target: { sender: { address: 'other', service: 'iMessage' } } }, lookup],
