@@ -227,10 +227,10 @@ class _ReplyWorker:
 
 
 class _ReplyTargets:
-    def __init__(self):
-        self.turns = {}
-        self.unmatched_drains = weakref.WeakValueDictionary()
-        self.lock = Lock()
+    def __init__(self, manager):
+        self.turns, self.unmatched_drains, self.lock = vars(manager).setdefault(
+            "_photon_messaging_turns_v1", ({}, weakref.WeakValueDictionary(), Lock())
+        )
 
     def replies_for(self, opener, turn, key, identity):
         replies = self.turns.get(id(opener))
@@ -326,7 +326,7 @@ def register(ctx):
         "photon-messaging.dm", lambda info: DM_GUIDANCE if info.get("platform") == "photon" else ""
     )
 
-    targets = _ReplyTargets()
+    targets = _ReplyTargets(ctx._manager)
     workers = weakref.WeakKeyDictionary()
     unloaded = False
 
@@ -432,8 +432,10 @@ def register(ctx):
 
         async def react(_runner, adapter, event, turn):
             mid = event.message_id
-            if event.internal or target is not None:
-                with targets.lock:
+            with targets.lock:
+                if unloaded:
+                    return {"error": "photon_unavailable"}
+                if event.internal or target is not None:
                     match = targets.verified_target(adapter, event, turn, target)
                     if match is None:
                         return {"error": "no_matching_photon_target"}
