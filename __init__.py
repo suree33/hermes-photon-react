@@ -11,12 +11,16 @@ from unicodedata import category
 from wcwidth import wcwidth
 from wcwidth.grapheme import _is_extended_pictographic, iter_graphemes
 
+DM_GUIDANCE = (
+    "Photon DMs: Fulfill pending requests. Prefer photon_react alone when acknowledgment suffices. "
+    "Prefer photon_reply when asked for a native reply or to answer distinct topics on their respective messages. "
+    "Otherwise use normal text for one topic, even across messages."
+)
+
 DESCRIPTION = (
-    "Set or remove your Tapback on the current Photon DM. "
-    "Choose one: emoji or remove=true. "
-    "Omit target for the opener. For a later message, use the exact message_id from its steered Gateway origin. "
-    "Reply in text if the action fails, delivery is uncertain, or the user still needs an answer. "
-    "Otherwise reply only with [SILENT]."
+    "Set or remove your Tapback in this Photon DM. Pass either emoji or remove=true. "
+    "On failure or uncertain delivery, reply in text. "
+    "On success with nothing left to address, return only [SILENT]."
 )
 
 
@@ -86,10 +90,9 @@ async def _live_dm(plugin_id, action) -> dict:
 
 
 REPLY_DESCRIPTION = (
-    "Send native replies for separate topics or distinct follow-ups to the same message in this Photon DM turn. "
-    "Answer a single topic normally unless the user explicitly requests a native reply. "
-    "Use target='initial' for the opener or the exact message_id from a steered Gateway message origin. "
-    "Never retry or repeat an attempted answer; follow the result's next step."
+    "Send a native reply in this Photon DM turn. "
+    "Use target='initial' for the opener or the exact message_id from a steered message's Gateway origin. "
+    "Never retry or repeat an attempted answer, even if delivery is uncertain. Follow the result's next instruction."
 )
 
 
@@ -158,6 +161,10 @@ async def _reply(adapter, chat_id, sender_id, message_id, text) -> str:
 
 def register(ctx):
     from gateway import session_context as session
+
+    ctx.register_system_prompt_section(
+        "photon-messaging.dm", lambda info: DM_GUIDANCE if info.get("platform") == "photon" else ""
+    )
 
     turns = {}
     unmatched_drains = weakref.WeakValueDictionary()
@@ -341,7 +348,10 @@ def register(ctx):
                 "properties": {
                     "target": {
                         "type": "string", "minLength": 1,
-                        "description": "Omit for the opener. Explicit targets must be 'initial' or a verified steered message_id.",
+                        "description": (
+                            "Omit for the opener or use 'initial'. "
+                            "For a steered message, use the exact message_id from its Gateway origin."
+                        ),
                     },
                     "emoji": {
                         "type": "string", "minLength": 1,
