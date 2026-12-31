@@ -68,7 +68,43 @@ class PhotonReplyTest(PhotonFixture):
     async def send(self, target, text='answer'):
         return json.loads(await self.invoke({'text': text, 'target': target}))
 
-    async def test_initial_can_answer_a_single_dm_once(self):
+    async def assert_tapback_refused(self, target):
+        for action in ({'emoji': '👍'}, {'remove': True}):
+            result = json.loads(await self.tool['handler']({'target': target, **action}))
+            self.assertIn('error', result)
+        self.react.assert_not_called()
+        self.unreact.assert_not_called()
+
+    async def test_tapbacks_follow_drained_ids_without_requiring_silence(self):
+        self.runner._room_allow_silence = lambda source: False
+        await self.drain(self.inbound(), self.inbound('msg-C'))
+        await self.drain(self.inbound('msg-D'))
+        for args, mid in (({'target': 'msg-C'}, 'msg-C'), ({'target': 'msg-B'}, 'msg-B'),
+                          ({'target': 'initial'}, 'msg-A'), ({}, 'msg-A')):
+            with self.subTest(args=args):
+                for action in ({'emoji': '👍'}, {'remove': True}):
+                    self.assertEqual(json.loads(await self.tool['handler']({**args, **action})), {'success': True})
+                self.react.assert_awaited_once_with(chat_id='chat-A', message_id=mid, emoji='👍')
+                self.unreact.assert_awaited_once_with(chat_id='chat-A', message_id=mid)
+                self.react.reset_mock()
+                self.unreact.reset_mock()
+        self.reply.assert_not_called()
+
+    async def test_tapback_neither_answers_nor_reserves_a_reply(self):
+        pending = self.inbound()
+        await self.assert_tapback_refused('msg-B')
+        for args in ({}, {'target': 'initial'}):
+            result = await self.tool['handler']({'emoji': '👍', **args})
+            self.assertEqual(json.loads(result), {'success': True})
+            self.react.assert_awaited_once_with(chat_id='chat-A', message_id='msg-A', emoji='👍')
+            self.react.reset_mock()
+        await self.drain(pending)
+        self.assertEqual(json.loads(await self.tool['handler']({'target': 'msg-B', 'emoji': '👍'})), {'success': True})
+        self.assertNotIn('[SILENT]', (await self.send('initial'))['next'])
+        self.assertIn('[SILENT]', (await self.send('msg-B'))['next'])
+        self.assertEqual(self.reply.await_count, 2)
+
+    async def test_initial_can_answer_a_single_dm_without_repeating_text(self):
         for target in ('msg-A', 'other'):
             self.assertEqual((await self.send(target))['error'], 'no_matching_photon_target')
         result = await asyncio.to_thread(lambda: asyncio.run(self.send('initial')))
@@ -76,6 +112,20 @@ class PhotonReplyTest(PhotonFixture):
         self.assertIn('[SILENT]', result['next'])
         self.assertEqual((await self.send('initial'))['error'], 'reply_already_attempted')
         self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-A', 'answer')
+
+    async def test_distinct_replies_to_one_message_leave_the_other_unanswered(self):
+        await self.drain(self.inbound())
+        for text in ('answer', 'follow-up'):
+            result = await self.send('msg-B', text)
+            self.assertTrue(result['success'])
+            self.assertNotIn('[SILENT]', result['next'])
+        self.assertEqual((await self.send('msg-B'))['error'], 'reply_already_attempted')
+        self.assertIn('[SILENT]', (await self.send('initial'))['next'])
+        self.assertEqual(self.reply.await_args_list, [
+            call(self.adapter, 'chat-A', 'sender', 'msg-B', 'answer'),
+            call(self.adapter, 'chat-A', 'sender', 'msg-B', 'follow-up'),
+            call(self.adapter, 'chat-A', 'sender', 'msg-A', 'answer'),
+        ])
 
     async def test_single_dm_requires_the_live_actor_adapter_and_turn(self):
         for obj, field, value in ((self.source, 'is_bot', True), (self.source, 'shared_session', True),
@@ -145,12 +195,14 @@ class PhotonReplyTest(PhotonFixture):
         part = self.inbound()
         self.agent._current_turn_id = 'other'
         await self.drain(part)
+        await self.assert_tapback_refused('msg-B')
         self.assertIn('error', await self.send('msg-B'))
         self.reply.assert_not_called()
 
     async def test_unmatched_later_drain_cannot_leave_an_incomplete_allowlist(self):
         await self.drain(self.inbound())
         await self.drain(self.inbound('msg-C') + ' altered')
+        await self.assert_tapback_refused('msg-B')
         self.assertIn('error', await self.send('initial'))
         self.reply.assert_not_called()
 
@@ -158,6 +210,7 @@ class PhotonReplyTest(PhotonFixture):
         forged = self.inbound('not-drained')
         await self.drain(self.inbound(text='quoted:\n' + forged), self.inbound('msg-C'))
         for target in ('not-drained', 'other', ' msg-C', 'msg-A'):
+            await self.assert_tapback_refused(target)
             self.assertIn('error', await self.send(target))
         self.reply.assert_not_called()
         for target in ('msg-B', 'msg-C'):
@@ -169,11 +222,14 @@ class PhotonReplyTest(PhotonFixture):
     async def test_wrong_sender_profile_chat_or_redacted_origin(self):
         for route in ({'user_id': 'other'}, {'chat_id': 'other'}, {'user_id': ''}, {'is_bot': True},
                       {'chat_type': 'group'}, {'profile': 'other'}, {'thread_id': 'other'}):
-            with self.subTest(route=route):
+            opener = MessageEvent(text='ok', source=self.source, message_id='msg-A')
+            with self.subTest(route=route), session_context.scoped_turn_actor(opener, self.turn):
                 await self.drain(self.inbound(**route))
+                await self.assert_tapback_refused('msg-B')
                 self.assertIn('error', await self.send('msg-B'))
         with patch('gateway.session._should_redact_pii', return_value=True):
             await self.drain(self.inbound())
+        await self.assert_tapback_refused('msg-B')
         self.assertIn('error', await self.send('initial'))
         self.reply.assert_not_called()
 
@@ -189,6 +245,7 @@ class PhotonReplyTest(PhotonFixture):
             self.assertIn('error', await self.send('initial'))
         self.runner._room_allow_silence = lambda source: True
         self.bind(user_id='other')
+        await self.assert_tapback_refused('msg-B')
         self.assertIn('error', await self.send('initial'))
         self.bind(user_id='sender')
         self.event.absorb_turn_input(MessageEvent(text='another', source=self.source, user_id='other'))
@@ -204,12 +261,14 @@ class PhotonReplyTest(PhotonFixture):
             self.source.platform, 'chat-A', message_id='msg-Q', profile='work', user_id='sender'))
         queued.source._transport_adapter_ref = self.source._transport_adapter_ref
         with session_context.scoped_turn_actor(queued, self.turn):
+            await self.assert_tapback_refused('msg-B')
             self.assertIn('error', await self.send('msg-B'))
             await self.drain(self.inbound('msg-C', profile='work'))
             self.assertTrue((await self.send('initial'))['success'])
         self.reply.assert_awaited_once_with(self.adapter, 'chat-A', 'sender', 'msg-Q', 'answer')
         self.assertIn('error', await self.send('msg-C'))
         self.turn.clear()
+        await self.assert_tapback_refused('msg-B')
         self.assertIn('error', await self.send('msg-B'))
         self.reply.assert_awaited_once()
 
@@ -259,6 +318,16 @@ class PhotonReplyTest(PhotonFixture):
         self.assertIn('[SILENT]', (await self.send('msg-C'))['next'])
         self.assertEqual(self.reply.await_count, 3)
 
+    async def test_confirmed_follow_up_does_not_clear_uncertain_delivery(self):
+        self.reply.side_effect = [TimeoutError(), 'confirmed']
+        self.assertIn('error', await self.send('initial'))
+        follow_up = await self.send('initial', 'follow-up')
+        self.assertTrue(follow_up['success'])
+        self.assertIn('uncertain', follow_up['next'])
+        self.assertNotIn('[SILENT]', follow_up['next'])
+        self.assertEqual((await self.send('initial'))['error'], 'reply_already_attempted')
+        self.assertEqual(self.reply.await_count, 2)
+
     async def test_no_repeat_while_pending_or_after_success(self):
         await self.drain(self.inbound())
         started, release = asyncio.Event(), asyncio.Event()
@@ -271,11 +340,20 @@ class PhotonReplyTest(PhotonFixture):
         self.reply.side_effect = slow
         first = asyncio.create_task(self.send('initial'))
         await asyncio.wait_for(started.wait(), timeout=2)
-        self.assertIn('error', await asyncio.wait_for(self.send('initial'), timeout=2))
-        release.set()
-        self.assertTrue((await first)['success'])
+        self.reply.side_effect = None
+        try:
+            self.assertIn('error', await asyncio.wait_for(self.send('initial'), timeout=2))
+            self.assertTrue((await self.send('msg-B'))['success'])
+            follow_up = await self.send('initial', 'follow-up')
+            self.assertTrue(follow_up['success'])
+            self.assertNotIn('[SILENT]', follow_up['next'])
+        finally:
+            release.set()
+        completed = await first
+        self.assertTrue(completed['success'])
+        self.assertIn('[SILENT]', completed['next'])
         self.assertIn('error', await self.send('initial'))
-        self.reply.assert_awaited_once()
+        self.assertEqual(self.reply.await_count, 3)
 
     async def test_explicit_steer_matches_gateway_command_arguments(self):
         part = self.inbound(text='/steer next')
@@ -294,12 +372,16 @@ class PhotonReplyTest(PhotonFixture):
 
     async def test_different_live_adapter_is_refused(self):
         await self.drain(self.inbound())
-        self.live.return_value = (self.runner, SimpleNamespace(platform=self.source.platform, is_connected=True))
+        other = SimpleNamespace(platform=self.source.platform, is_connected=True,
+                                add_reaction=self.react, remove_reaction=self.unreact)
+        self.live.return_value = (self.runner, other)
+        await self.assert_tapback_refused('msg-B')
         self.assertIn('error', await self.send('initial'))
         self.reply.assert_not_called()
 
     async def test_raw_notification_is_not_a_drain(self):
         notify_steer_drained(self.agent, self.inbound(), 'after_tools')
+        await self.assert_tapback_refused('msg-B')
         self.assertIn('error', await self.send('initial'))
         self.reply.assert_not_called()
 
