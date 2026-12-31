@@ -55,12 +55,13 @@ async def _live_dm(plugin_id, action) -> dict:
     chat_id = session.bound_session_env("HERMES_SESSION_CHAT_ID")
     message_id = session.bound_session_env("HERMES_SESSION_MESSAGE_ID")
     profile = get_active_profile_name()
-    if (not key or event is None or event.internal or is_delegated_child_context()
+    if (not key or event is None or is_delegated_child_context()
             or session.bound_session_env("HERMES_CRON_SESSION")
             or session.bound_session_env("HERMES_SESSION_PLATFORM") != "photon"
             or session.bound_session_env("HERMES_SESSION_CHAT_TYPE") != "dm"
             or session.bound_session_env("HERMES_SESSION_PROFILE") not in ("", profile)
-            or not all(isinstance(v, str) and v.strip() for v in (chat_id, message_id))):
+            or not (isinstance(chat_id, str) and chat_id.strip())
+            or (not event.internal and not (isinstance(message_id, str) and message_id.strip()))):
         return {"error": "no_current_photon_dm"}
     if not plugin_capability_granted(plugin_id, "gateway.platform_actions"):
         return {"error": "gateway.platform_actions not granted"}
@@ -78,8 +79,11 @@ async def _live_dm(plugin_id, action) -> dict:
         source = event.source
         if (source.platform != platform or source.chat_type != "dm" or source.chat_id != chat_id
                 or source.profile not in (None, "", profile) or source.profile_route_rejected or event.user_id == ""
-                or not isinstance(event.message_id, str) or not event.message_id.strip()
-                or event.message_id != source.message_id or event.reply_anchor_override
+                or event.reply_anchor_override):
+            return {"error": "ambiguous_photon_target"}
+        if not event.internal and (
+                not isinstance(event.message_id, str) or not event.message_id.strip()
+                or event.message_id != source.message_id
                 or (state.turn.follow_up_event is not event and message_id != event.message_id)):
             return {"error": "ambiguous_photon_target"}
         if not adapter.is_connected or adapter.platform != platform:
@@ -91,24 +95,30 @@ async def _live_dm(plugin_id, action) -> dict:
 
 REPLY_DESCRIPTION = (
     "Send a native reply in this Photon DM turn. "
-    "Use target='initial' for the opener or the exact message_id from a steered message's Gateway origin. "
+    "Use target='initial' for a user opener or the exact message_id from a steered message's Gateway origin. "
     "Never retry or repeat an attempted answer, even if delivery is uncertain. Follow the result's next instruction."
 )
 
 
-def _identity(event):
+def _identity(event, ingress_ref=None):
     from hermes_cli.profiles import get_active_profile_name
 
     source = event.source
-    if (event.internal or event.reply_anchor_override or source.is_bot or source.profile_route_rejected
+    transport = source._transport_adapter_ref
+    if event.internal and transport is None:
+        transport = ingress_ref
+    if (event.reply_anchor_override or source.is_bot or source.profile_route_rejected
             or source.platform.value != "photon" or source.chat_type != "dm"
-            or source.detached_route or source.shared_session or source.thread_id or event.message_id == "initial"
-            or not source._transport_adapter_ref or source._transport_adapter_ref() is None
-            or not all(isinstance(v, str) and v.strip() for v in (source.chat_id, source.user_id, event.message_id))
-            or event.sender_id() != source.user_id or event.message_id != source.message_id):
+            or source.detached_route or source.shared_session or source.thread_id
+            or not transport or transport() is None
+            or not all(isinstance(v, str) and v.strip() for v in (source.chat_id, source.user_id))
+            or event.sender_id() != source.user_id):
+        return None
+    if not event.internal and (not isinstance(event.message_id, str) or not event.message_id.strip()
+                               or event.message_id == "initial" or event.message_id != source.message_id):
         return None
     return (source.profile or get_active_profile_name(), source.chat_id, source.user_id,
-            source.user_id_alt, source.scope_id, source.parent_chat_id, source._transport_adapter_ref)
+            source.user_id_alt, source.scope_id, source.parent_chat_id, transport)
 
 
 class _Replies:
@@ -117,9 +127,10 @@ class _Replies:
         self.turn = weakref.ref(turn)
         self.turn_id = turn.agent._current_turn_id
         self.identity = identity
+        self.transport = identity[-1]
         self.invalidated = False
         self.pending = {}
-        self.targets = {"initial": opener.message_id}
+        self.targets = {} if opener.internal else {"initial": opener.message_id}
         self.attempted = set()
         self.delivered = set()
 
@@ -127,7 +138,8 @@ class _Replies:
         turn = self.turn()
         return (not self.invalidated and turn is not None and turn.running_event() is event and key == self.key
                 and self.turn_id == getattr(turn.agent, "_current_turn_id", None)
-                and _identity(event) == self.identity and event.message_id == self.targets.get("initial"))
+                and _identity(event, self.transport) == self.identity
+                and (None if event.internal else event.message_id) == self.targets.get("initial"))
 
 
 async def _reply(adapter, chat_id, sender_id, message_id, text) -> str:
@@ -181,7 +193,7 @@ def register(ctx):
         from gateway.platforms.event import MessageType
 
         identity = _identity(event)
-        if not identity or event.message_type != MessageType.TEXT or event.media_urls or event.media_types:
+        if event.internal or not identity or event.message_type != MessageType.TEXT or event.media_urls or event.media_types:
             return
         command = event.get_command()
         if command not in (None, "steer"):
@@ -190,7 +202,8 @@ def register(ctx):
         state = gateway._peek_session_state(key)
         opener = state.turn.running_event() if state else None
         if (not opener or not getattr(state.turn.agent, "_current_turn_id", None)
-                or _identity(opener) != identity or event.message_id == opener.message_id):
+                or _identity(opener, event.source._transport_adapter_ref) != identity
+                or event.message_id == opener.message_id):
             return
         text = (event.get_command_args() if command == "steer" else event.text).strip()
         if not text:
@@ -201,7 +214,7 @@ def register(ctx):
             return
         with lock:
             replies = replies_for(opener, state.turn, key, identity)
-            if replies is not None and len(replies.pending) + len(replies.targets) < 64:
+            if replies is not None and replies.identity == identity and len(replies.pending) + len(replies.targets) < 64:
                 replies.pending[sha256(envelope.encode()).digest()] = event.message_id
 
     def on_steer_drained(session_id, turn_id, platform, text, **kwargs):
@@ -234,14 +247,18 @@ def register(ctx):
 
     def verified_target(adapter, event, turn, target):
         key = session.bound_session_key()
-        identity = _identity(event)
-        if (not identity or not getattr(turn.agent, "_current_turn_id", None)
-                or event.source._transport_adapter_ref() is not adapter
+        if (not getattr(turn.agent, "_current_turn_id", None)
                 or session.bound_session_env("HERMES_SESSION_ACTOR_ID") != event.sender_id()):
             return None
-        replies = replies_for(event, turn, key, identity) if target == "initial" else turns.get(id(event))
+        if target == "initial":
+            identity = _identity(event)
+            if event.internal or not identity or event.source._transport_adapter_ref() is not adapter:
+                return None
+            replies = replies_for(event, turn, key, identity)
+        else:
+            replies = turns.get(id(event))
         if (not replies or replies.turn() is not turn or not replies.current(event, key)
-                or target not in replies.targets):
+                or replies.transport() is not adapter or target not in replies.targets):
             return None
         return replies, replies.targets[target]
 
@@ -252,9 +269,9 @@ def register(ctx):
                 if match is None:
                     return {"error": "no_matching_photon_target"}
                 replies, mid = match
-                if len(replies.targets) < 2 and replies.pending:
+                if target == "initial" and len(replies.targets) == 1 and replies.pending:
                     return {"error": "no_matching_photon_target"}
-                if runner._room_allow_silence(event.source) is not True:
+                if not event.internal and runner._room_allow_silence(event.source) is not True:
                     return {"error": "allow_silence_required"}
                 attempt = (mid, sha256(text.encode()).digest())
                 if attempt in replies.attempted:
@@ -269,7 +286,7 @@ def register(ctx):
                 if replies.attempted != replies.delivered:
                     guidance = "Check all results. Report uncertain delivery without repeating it. Answer only unattempted topics."
                 elif (answered == set(replies.targets.values()) and replies.current(event, session.bound_session_key())
-                      and runner._room_allow_silence(event.source) is True):
+                      and (event.internal or runner._room_allow_silence(event.source) is True)):
                     guidance = "Handle any new messages first. If nothing is unanswered, return only [SILENT]."
                 else:
                     guidance = "Answer only unattempted topics."
@@ -317,7 +334,7 @@ def register(ctx):
 
         async def react(_runner, adapter, event, turn):
             mid = event.message_id
-            if target is not None:
+            if event.internal or target is not None:
                 with lock:
                     match = verified_target(adapter, event, turn, target)
                     if match is None:
@@ -349,7 +366,7 @@ def register(ctx):
                     "target": {
                         "type": "string", "minLength": 1,
                         "description": (
-                            "Omit for the opener or use 'initial'. "
+                            "Omit for a user opener or use 'initial'. "
                             "For a steered message, use the exact message_id from its Gateway origin."
                         ),
                     },
