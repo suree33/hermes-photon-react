@@ -12,20 +12,26 @@ from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
 from gateway.session_state import TurnState
+from hermes_cli.plugins import PluginManager
 
 
 class PhotonFixture(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.manager = PluginManager()
+        self.register_plugin()
+
+    def register_plugin(self):
         path = Path(__file__).with_name('__init__.py')
         self.assertTrue(path.is_file(), 'Missing plugin entry point')
         spec = importlib.util.spec_from_file_location('photon_react', path)
         plugin = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(plugin)
-        ctx = Mock(plugin_id='photon-messaging')
+        ctx = Mock(plugin_id='photon-messaging', _manager=self.manager)
         plugin.register(ctx)
         self.unload = ctx.on_unload.call_args.args[0]
         self.plugin = plugin
         self.hooks = dict(call.args for call in ctx.register_hook.call_args_list)
+        self.manager._hooks = {name: [hook] for name, hook in self.hooks.items()}
         self.tools = {call.kwargs['name']: call.kwargs for call in ctx.register_tool.call_args_list}
         self.tool = self.tools['photon_react']
         self.invoke = self.tool['handler']
