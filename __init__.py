@@ -136,12 +136,13 @@ class _Replies:
         self.attempted = set()
         self.delivered = set()
 
-    def current(self, event, key):
-        turn = self.turn()
-        return (not self.invalidated and turn is not None and turn.running_event() is event and key == self.key
-                and self.turn_id == getattr(turn.agent, "_current_turn_id", None)
-                and _identity(event, self.transport) == self.identity
-                and (None if event.internal else event.message_id) == self.targets.get("initial"))
+
+def _current_turn(replies, event, key):
+    turn = replies.turn()
+    return (not replies.invalidated and turn is not None and turn.running_event() is event and key == replies.key
+            and replies.turn_id == getattr(turn.agent, "_current_turn_id", None)
+            and _identity(event, replies.transport) == replies.identity
+            and (None if event.internal else event.message_id) == replies.targets.get("initial"))
 
 
 _REPLY_TIMEOUT = 20
@@ -225,37 +226,20 @@ class _ReplyWorker:
         return receipt
 
 
-def register(ctx):
-    from gateway import session_context as session
+class _ReplyTargets:
+    def __init__(self):
+        self.turns = {}
+        self.unmatched_drains = weakref.WeakValueDictionary()
+        self.lock = Lock()
 
-    ctx.register_system_prompt_section(
-        "photon-messaging.dm", lambda info: DM_GUIDANCE if info.get("platform") == "photon" else ""
-    )
-
-    turns = {}
-    unmatched_drains = weakref.WeakValueDictionary()
-    lock = Lock()  # Gateway ingress and the agent's drain hook run on different threads.
-
-    workers = weakref.WeakKeyDictionary()
-    unloaded = False
-
-    def shutdown():
-        nonlocal unloaded
-        with lock:
-            unloaded = True
-            for worker in list(workers.values()):
-                worker.shutdown()
-
-    ctx.on_unload(shutdown)
-
-    def replies_for(opener, turn, key, identity):
-        replies = turns.get(id(opener))
-        if replies is None and len(turns) < 128 and id(opener) not in unmatched_drains:
-            replies = turns[id(opener)] = _Replies(key, turn, identity, opener)
-            weakref.finalize(opener, turns.pop, id(opener), None)
+    def replies_for(self, opener, turn, key, identity):
+        replies = self.turns.get(id(opener))
+        if replies is None and len(self.turns) < 128 and id(opener) not in self.unmatched_drains:
+            replies = self.turns[id(opener)] = _Replies(key, turn, identity, opener)
+            weakref.finalize(opener, self.turns.pop, id(opener), None)
         return replies
 
-    def pre_gateway_dispatch(event, gateway, **kwargs):
+    def pre_gateway_dispatch(self, event, gateway, **kwargs):
         from gateway.platforms.event import MessageType
 
         identity = _identity(event)
@@ -278,23 +262,24 @@ def register(ctx):
         lines = envelope.split("\n", 2)
         if len(lines) != 3 or json.loads(lines[1]).get("message_id") != event.message_id:
             return
-        with lock:
-            replies = replies_for(opener, state.turn, key, identity)
+        with self.lock:
+            replies = self.replies_for(opener, state.turn, key, identity)
             if replies is not None and replies.identity == identity and len(replies.pending) + len(replies.targets) < 64:
                 replies.pending[sha256(envelope.encode()).digest()] = event.message_id
 
-    def on_steer_drained(session_id, turn_id, platform, text, **kwargs):
+    def on_steer_drained(self, session_id, turn_id, platform, text, **kwargs):
         from agent.delegation_context import is_delegated_child_context
+        from gateway import session_context as session
 
         event = session._SESSION_TURN_EVENT.get()
         if platform != "photon" or event is None or is_delegated_child_context():
             return
-        with lock:
-            replies = turns.get(id(event))
+        with self.lock:
+            replies = self.turns.get(id(event))
             if replies is None:
-                unmatched_drains[id(event)] = event
+                self.unmatched_drains[id(event)] = event
                 return
-            if not replies.current(event, session.bound_session_key()):
+            if not _current_turn(replies, event, session.bound_session_key()):
                 return
             agent = replies.turn().agent
             if not session_id or not turn_id or session_id != agent.session_id or turn_id != agent._current_turn_id:
@@ -308,10 +293,9 @@ def register(ctx):
                 return
             replies.targets.update((mid, mid) for mid in ids)
 
-    ctx.register_hook("pre_gateway_dispatch", pre_gateway_dispatch)
-    ctx.register_hook("on_steer_drained", on_steer_drained)
+    def verified_target(self, adapter, event, turn, target):
+        from gateway import session_context as session
 
-    def verified_target(adapter, event, turn, target):
         key = session.bound_session_key()
         if (not getattr(turn.agent, "_current_turn_id", None)
                 or session.bound_session_env("HERMES_SESSION_ACTOR_ID") != event.sender_id()):
@@ -320,26 +304,50 @@ def register(ctx):
             identity = _identity(event)
             if event.internal or not identity or event.source._transport_adapter_ref() is not adapter:
                 return None
-            replies = replies_for(event, turn, key, identity)
+            replies = self.replies_for(event, turn, key, identity)
         else:
-            replies = turns.get(id(event))
-        if (not replies or replies.turn() is not turn or not replies.current(event, key)
+            replies = self.turns.get(id(event))
+        if (not replies or replies.turn() is not turn or not _current_turn(replies, event, key)
                 or replies.transport() is not adapter or target not in replies.targets):
             return None
         return replies, replies.targets[target]
 
+    def reply_target(self, adapter, event, turn, target):
+        match = self.verified_target(adapter, event, turn, target)
+        if match and target == "initial" and len(match[0].targets) == 1 and match[0].pending:
+            return None
+        return match
+
+
+def register(ctx):
+    from gateway import session_context as session
+
+    ctx.register_system_prompt_section(
+        "photon-messaging.dm", lambda info: DM_GUIDANCE if info.get("platform") == "photon" else ""
+    )
+
+    targets = _ReplyTargets()
+    workers = weakref.WeakKeyDictionary()
+    unloaded = False
+
+    def shutdown():
+        nonlocal unloaded
+        with targets.lock:
+            unloaded = True
+            for worker in list(workers.values()):
+                worker.shutdown()
+
+    ctx.on_unload(shutdown)
+
+    ctx.register_hook("pre_gateway_dispatch", targets.pre_gateway_dispatch)
+    ctx.register_hook("on_steer_drained", targets.on_steer_drained)
+
     async def photon_reply(args):
         async def send(runner, adapter, event, turn):
-            def reply_target():
-                match = verified_target(adapter, event, turn, target)
-                if match and target == "initial" and len(match[0].targets) == 1 and match[0].pending:
-                    return None
-                return match
-
-            with lock:
+            with targets.lock:
                 if unloaded:
                     return {"error": "photon_unavailable"}
-                match = reply_target()
+                match = targets.reply_target(adapter, event, turn, target)
                 if match is None:
                     return {"error": "no_matching_photon_target"}
                 replies, mid = match
@@ -363,19 +371,19 @@ def register(ctx):
                 state = runner._peek_session_state(replies.key)
                 if owner is not runner or live is not adapter or not adapter.is_connected or not state or state.turn is not turn:
                     return False
-                with lock:
-                    return (not unloaded and reply_target() == match
+                with targets.lock:
+                    return (not unloaded and targets.reply_target(adapter, event, turn, target) == match
                             and (event.internal or runner._room_allow_silence(event.source) is True))
 
             sent = await worker.reply(adapter, event.source.chat_id, event.sender_id(), mid, text, current)
             if not isinstance(sent, str) or not sent.strip():
                 return {"error": "reply_unconfirmed"}
-            with lock:
+            with targets.lock:
                 replies.delivered.add(attempt)
                 answered = {message_id for message_id, _ in replies.delivered}
                 if replies.attempted != replies.delivered:
                     guidance = "Check all results. Report uncertain delivery without repeating it. Answer only unattempted topics."
-                elif (answered == set(replies.targets.values()) and replies.current(event, session.bound_session_key())
+                elif (answered == set(replies.targets.values()) and _current_turn(replies, event, session.bound_session_key())
                       and (event.internal or runner._room_allow_silence(event.source) is True)):
                     guidance = "Handle any new messages first. If nothing is unanswered, return only [SILENT]."
                 else:
@@ -425,8 +433,8 @@ def register(ctx):
         async def react(_runner, adapter, event, turn):
             mid = event.message_id
             if event.internal or target is not None:
-                with lock:
-                    match = verified_target(adapter, event, turn, target)
+                with targets.lock:
+                    match = targets.verified_target(adapter, event, turn, target)
                     if match is None:
                         return {"error": "no_matching_photon_target"}
                     _, mid = match
