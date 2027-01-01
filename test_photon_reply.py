@@ -18,7 +18,6 @@ from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
-from hermes_cli.plugins import PluginManager
 from plugins.platforms.photon.adapter import PhotonAdapter
 
 from test_photon_react import PhotonFixture
@@ -52,9 +51,13 @@ class PhotonReplyTest(PhotonFixture):
         self.runner._busy_interrupt_and_ack = AsyncMock()
         self.live.return_value = (self.runner, self.adapter)
         self.enterContext(patch('gateway.run._load_gateway_config', return_value={}))
-        manager = PluginManager()
-        manager._hooks = {name: [hook] for name, hook in self.hooks.items()}
-        self.enterContext(patch('hermes_cli.plugins._delivery_manager', return_value=manager))
+        self.enterContext(patch('hermes_cli.plugins._delivery_manager', return_value=self.manager))
+
+    def reload_plugin(self):
+        self.unload()
+        self.register_plugin()
+        self.invoke = self.tools['photon_reply']['handler']
+        self.enterContext(patch.object(self.plugin._ReplyWorker, 'reply', self.reply))
 
     def inbound(self, mid='msg-B', text='next', **route):
         source = SessionSource(self.source.platform, route.pop('chat_id', 'chat-A'), message_id=mid,
@@ -172,6 +175,8 @@ class PhotonReplyTest(PhotonFixture):
         adapter._event_session_key = lambda event: key
         adapter._busy_session_handler = AsyncMock(side_effect=AssertionError('legacy callback bypassed ingress'))
         adapter.send = AsyncMock(side_effect=AssertionError('real send attempted'))
+        adapter.add_reaction = self.react
+        adapter.remove_reaction = self.unreact
         await adapter._dispatch_inbound({
             'space': {'type': 'dm', 'id': 'chat-A'}, 'sender': {'id': 'sender'},
             'messageId': 'msg-B', 'content': {'type': 'text', 'text': '  next  '},
@@ -187,8 +192,6 @@ class PhotonReplyTest(PhotonFixture):
         self.bind(user_id='sender', message_id='')
         self.runner._room_allow_silence = lambda source: False
         await self.dispatch_busy_dm()
-        self.adapter.add_reaction = self.react
-        self.adapter.remove_reaction = self.unreact
         await self.assert_tapback_refused('msg-B')
         self.assertIn('error', await self.send('msg-B'))
         await self.drain()
@@ -242,6 +245,54 @@ class PhotonReplyTest(PhotonFixture):
             call(self.adapter, 'chat-A', 'sender', 'msg-A', 'answer', ANY),
             call(self.adapter, 'chat-A', 'sender', 'msg-B', 'second', ANY),
         ])
+
+    async def test_reload_between_busy_dispatch_and_drain_preserves_targets(self):
+        await self.dispatch_busy_dm()
+        self.reload_plugin()
+        await self.drain()
+        first = await self.send('initial')
+        self.assertTrue(first.get('success'), first)
+        self.assertNotIn('[SILENT]', first['next'])
+        self.reload_plugin()
+        result = await self.tool['handler']({'target': 'msg-B', 'emoji': '👍'})
+        self.assertEqual(json.loads(result), {'success': True})
+        self.react.assert_awaited_once_with(chat_id='chat-A', message_id='msg-B', emoji='👍')
+        self.assertIn('[SILENT]', (await self.send('msg-B', 'second'))['next'])
+        self.assertEqual(self.reply.await_args_list, [
+            call(self.adapter, 'chat-A', 'sender', 'msg-A', 'answer', ANY),
+            call(self.adapter, 'chat-A', 'sender', 'msg-B', 'second', ANY),
+        ])
+
+    async def test_unloaded_tapback_cannot_use_new_targets(self):
+        old_handler = self.tool['handler']
+        self.reload_plugin()
+        await self.drain(self.inbound())
+        result = await old_handler({'target': 'msg-B', 'emoji': '👍'})
+        self.assertEqual(json.loads(result), {'error': 'photon_unavailable'})
+        self.react.assert_not_called()
+
+    async def test_reload_does_not_promote_pending_steers(self):
+        self.inbound()
+        self.reload_plugin()
+        await self.assert_tapback_refused('msg-B')
+        for target in ('msg-B', 'initial'):
+            self.assertEqual((await self.send(target)).get('error'), 'no_matching_photon_target')
+        self.reply.assert_not_called()
+
+    async def test_reload_keeps_confirmed_and_timed_out_attempts(self):
+        self.reply.side_effect = ['sent', TimeoutError()]
+        self.assertTrue((await self.send('initial'))['success'])
+        self.assertEqual((await self.send('initial', 'follow-up'))['error'], 'reply_unconfirmed')
+        self.reload_plugin()
+        for text in ('answer', 'follow-up'):
+            self.assertEqual((await self.send('initial', text))['error'], 'reply_already_attempted')
+        self.assertEqual(self.reply.await_count, 2)
+
+    async def test_reload_keeps_unmatched_drain_blocked(self):
+        await self.drain('unverified')
+        self.reload_plugin()
+        self.assertEqual((await self.send('initial')).get('error'), 'no_matching_photon_target')
+        self.reply.assert_not_called()
 
     async def test_session_or_turn_reuse_cannot_promote_a_candidate(self):
         part = self.inbound()
