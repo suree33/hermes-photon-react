@@ -256,7 +256,7 @@ class PhotonReplyTest(PhotonFixture):
         self.assertIn('error', await self.send('msg-A'))
         first = await asyncio.to_thread(lambda: asyncio.run(self.send('initial')))
         self.assertTrue(first['success'])
-        self.assertNotIn('[SILENT]', first['next'])
+        self.assertNotIn('[SILENT]', str(first))
         last = await self.send('msg-B', 'second')
         self.assertTrue(last['success'])
         self.assertIn('[SILENT]', last['next'])
@@ -360,7 +360,7 @@ class PhotonReplyTest(PhotonFixture):
         for target in ('msg-B', 'msg-C'):
             result = await self.send(target)
             self.assertTrue(result['success'])
-            self.assertNotIn('[SILENT]', result['next'])
+            self.assertNotIn('[SILENT]', str(result))
         self.assertIn('[SILENT]', (await self.send('initial'))['next'])
         self.assertEqual(self.reply.await_args_list, [
             call(self.adapter, 'chat-A', 'sender', 'msg-B', 'answer', ANY),
@@ -446,7 +446,7 @@ class PhotonReplyTest(PhotonFixture):
                     self.assertEqual(result['error'], error)
                     self.assertIn('Never retry', result['next'])
                     self.assertNotIn('private', str(result))
-                    self.assertNotIn('[SILENT]', result['next'])
+                    self.assertNotIn('[SILENT]', str(result))
         self.assertEqual(self.reply.await_args_list, [
             call(self.adapter, 'chat-A', 'sender', 'msg-A', 'answer', ANY),
             call(self.adapter, 'chat-A', 'sender', 'msg-B', 'answer', ANY),
@@ -575,8 +575,10 @@ class PhotonReplyTest(PhotonFixture):
             'senderId': 'sender', 'messageId': 'msg-A', 'text': 'answer',
         })
         stale = json.dumps({'id': request_id, 'sentMessageId': 'stale'}).encode()
+        self.process.stdout.readline.reset_mock()
         self.process.stdout.readline.side_effect = [stale + b'\n']
         self.assertEqual((await self.send('msg-B')).get('error'), 'reply_unconfirmed')
+        self.process.stdout.readline.assert_awaited_once()
         self.assertEqual(self.process.stdin.write.call_count, 2)
         second = json.loads(self.process.stdin.write.call_args.args[0])
         self.assertNotEqual(second.pop('id'), request_id)
