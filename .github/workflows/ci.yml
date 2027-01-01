@@ -38,7 +38,6 @@ jobs:
       - uses: actions/setup-node@v7.2.0
         with:
           node-version-file: .hermes-agent/.nvmrc
-          package-manager-cache: false
       - name: Run unit tests
         run: .hermes-agent/.venv/bin/python -m unittest -v
       - name: Test native replies with the offline Spectrum transport
