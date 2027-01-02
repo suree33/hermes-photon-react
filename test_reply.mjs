@@ -10,7 +10,7 @@ const sender = fileURLToPath(new URL('./reply.mjs', import.meta.url));
 const senderId = '+12025550100';
 const chatId = `any;-;${senderId}`;
 const request = { id: '1', messageId: 'initial', text: 'answer', projectId: 'offline', projectSecret: 'dummy-secret', chatId, senderId };
-const fixture = JSON.parse(process.env.REPLY_FIXTURE ?? '{}');
+const fixture = process.argv[1] === sender ? JSON.parse(process.env.REPLY_FIXTURE) : null;
 const record = (...args) => writeSync(3, JSON.stringify(args) + '\n');
 
 let grpcUrl;
@@ -58,10 +58,18 @@ export function createGrpcClient() {
 }
 
 if (process.argv[1] === sender) {
-  Socket.prototype.connect = () => { throw new Error('Network disabled'); };
+  Socket.prototype.connect = () => {
+    record('unexpected connection');
+    throw new Error('Network disabled');
+  };
   globalThis.fetch = async (url, init) => {
     const path = new URL(url).pathname;
     if (init?.method === 'POST' && path === '/projects/offline/imessage/tokens') {
+      const credentials = btoa(`${request.projectId}:${request.projectSecret}`);
+      if (new Headers(init.headers).get('authorization') !== `Basic ${credentials}`) {
+        record('wrong project credentials');
+        throw new Error('Unexpected credentials');
+      }
       const numbers = { a: '+12025550101', b: '+12025550102' };
       const auth = fixture.multiple ? { a: 'token-a', b: 'token-b' } : { a: 'token-a' };
       return Response.json({ succeed: true, data: { type: 'dedicated', auth, numbers, expiresIn: 3600 } });
@@ -92,17 +100,19 @@ if (process.argv[1] === sender) {
     assert.ifError(child.error);
     assert.equal(child.signal, null);
     const calls = child.output[3].trim().split('\n').filter(Boolean).map(JSON.parse);
-    return { status: child.status, stdout: child.stdout, stderr: child.stderr, calls };
+    const lines = child.stdout.split('\n');
+    assert.equal(lines.pop(), '', 'each receipt must end with a newline');
+    return { status: child.status, receipts: lines.map(JSON.parse), stderr: child.stderr, calls };
   }
 
   const lookup = [['init'], ['get', 'initial'], ['close']];
   const attempted = [['init'], ['get', 'initial'], ['send', chatId, 'answer', { replyTo: 'initial' }], ['close']];
-  const receipt = '{"id":"1","sentMessageId":"sent-id"}\n';
+  const receipt = { id: '1', sentMessageId: 'sent-id' };
   const second = { id: '2', chatId, senderId, messageId: 'steer-id', text: 'second answer ☃\n*literal*' };
 
   test('native replies to original and steer messages share one client without subscriptions', () => {
     assert.deepEqual(run({ messageId: 'original-id', text: 'first answer' }, {}, [second]), {
-      status: 0, stdout: receipt + '{"id":"2","sentMessageId":"steer-sent"}\n', stderr: '',
+      status: 0, receipts: [receipt, { id: '2', sentMessageId: 'steer-sent' }], stderr: '',
       calls: [
         ['init'], ['get', 'original-id'], ['send', chatId, 'first answer', { replyTo: 'original-id' }],
         ['get', 'steer-id'], ['send', chatId, second.text, { replyTo: 'steer-id' }], ['close'],
@@ -112,7 +122,7 @@ if (process.argv[1] === sender) {
 
   test('a distinct follow-up reuses one client and checks the target again', () => {
     assert.deepEqual(run({}, {}, [{ ...second, messageId: 'initial' }]), {
-      status: 0, stdout: receipt + '{"id":"2","sentMessageId":"sent-id"}\n', stderr: '',
+      status: 0, receipts: [receipt, { id: '2', sentMessageId: 'sent-id' }], stderr: '',
       calls: [...attempted.slice(0, -1), ['get', 'initial'], ['send', chatId, second.text, { replyTo: 'initial' }], ['close']],
     });
   });
@@ -124,7 +134,7 @@ if (process.argv[1] === sender) {
   ]) {
     test(`follow-up fails closed on a ${change} target despite a warm cache`, () => {
       assert.deepEqual(run({}, scenario, [{ ...second, messageId: 'initial' }]), {
-        status: 1, stdout: receipt, stderr: 'Photon reply failed\n',
+        status: 1, receipts: [receipt], stderr: 'Photon reply failed\n',
         calls: [...attempted.slice(0, -1), ['get', 'initial'], ['close']],
       });
     });
@@ -133,20 +143,22 @@ if (process.argv[1] === sender) {
   for (const field of ['projectId', 'projectSecret']) {
     test(`rejects a second ${field} and discards subsequent requests`, () => {
       assert.deepEqual(run({}, {}, [{ ...second, [field]: request[field] }, second]), {
-        status: 1, stdout: receipt, stderr: 'Photon reply failed\n', calls: attempted,
+        status: 1, receipts: [receipt], stderr: 'Photon reply failed\n', calls: attempted,
       });
     });
   }
 
   test('a failed teardown cannot erase a confirmed receipt', () => {
     const result = run({}, { closeError: true });
-    assert.equal(result.stdout, receipt);
+    assert.deepEqual(result.receipts, [receipt]);
     assert.deepEqual(result.calls, attempted);
   });
 
   for (const [name, scenario, calls, input] of [
     ['missing credentials', {}, [], { projectSecret: undefined }],
     ['invalid request ID', {}, [], { id: 1 }],
+    ['blank reply', {}, [], { text: '   ' }],
+    ['blank message ID', {}, [], { messageId: '  ' }],
     ['EOF during send', { pending: true }, attempted],
     ['SIGTERM during send', { pending: true, signal: 'SIGTERM' }, attempted],
     ['SIGINT during send', { pending: true, signal: 'SIGINT' }, attempted],
@@ -161,11 +173,13 @@ if (process.argv[1] === sender) {
     ['unconfirmed', { sent: { isSent: false } }, attempted],
     ['send error', { sent: { sendErrorCode: 1 } }, attempted],
     ['missing ID', { sent: { guid: '' } }, attempted],
+    ['newline in receipt ID', { sent: { guid: 'first\nsecond' } }, attempted],
+    ['carriage return in receipt ID', { sent: { guid: 'first\rsecond' } }, attempted],
     ['transport exception', { error: true }, attempted],
   ]) {
     test(`fails closed on ${name}`, () => {
       assert.deepEqual(run(input, scenario), {
-        status: 1, stdout: '', stderr: 'Photon reply failed\n', calls,
+        status: 1, receipts: [], stderr: 'Photon reply failed\n', calls,
       });
     });
   }
